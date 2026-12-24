@@ -1,0 +1,7 @@
+# WhaleBridge DSH bundle: starts the local WhaleBridge workbench and registers its
+# 15 MCP tools on the `whalebridge` server namespace. Installed by `dsh plugin add`.
+- insert:
+    - id: whalebridge
+      name: './index.js'
+      config:
+        enabled: true

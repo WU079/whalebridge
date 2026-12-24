@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#071019">
+  <meta name="description" content="鲸桥 WhaleBridge — 把 DeepSeek Harness、Codex、Antigravity 放进同一张任务板和同一条消息流的本地协作工作台。">
+  <title>鲸桥 · WhaleBridge</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <script>
+    try {
+      const saved = localStorage.getItem('whalebridge_theme');
+      if (saved === 'light' || saved === 'dark') document.documentElement.dataset.theme = saved;
+    } catch (_) {}
+  </script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app" aria-live="off">
+    <div class="boot-screen">
+      <div class="boot-mark"><img src="/favicon.svg" alt="" width="52" height="52"></div>
+      <div class="boot-text">鲸桥正在浮出水面…</div>
+    </div>
+  </div>
+  <div id="drawer-root"></div>
+  <div id="modal-root"></div>
+  <div id="toast-root" aria-live="polite"></div>
+  <noscript>鲸桥的前端需要启用 JavaScript。</noscript>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

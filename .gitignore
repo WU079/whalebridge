@@ -1,0 +1,9 @@
+data/
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
+# Local machine-specific MCP bundle (the portable DSH bundle lives at the repo root).
+integrations/dsh-mcp/
+# Browser test artifacts; regenerate with `npm run test:ui`.
+screenshots/e2e-*.png

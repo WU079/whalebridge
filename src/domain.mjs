@@ -1,0 +1,1082 @@
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+
+export class HubError extends Error {
+  constructor(message, status = 400, code = 'bad_request') {
+    super(message);
+    this.name = 'HubError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export const TASK_STATUSES = ['backlog', 'ready', 'in_progress', 'review', 'done'];
+export const TASK_STATUS_LABELS = {
+  backlog: '待整理', ready: '可开工', in_progress: '进行中', review: '评审中', done: '已完成',
+};
+export const PRIORITIES = ['low', 'medium', 'high', 'urgent'];
+export const PRIORITY_LABELS = { low: '低', medium: '中', high: '高', urgent: '紧急' };
+export const RUN_STATUS_LABELS = {
+  running: '进行中', awaiting_human: '待用户验收', completed: '已完成', cancelled: '已撤回',
+};
+
+const iso = () => new Date().toISOString();
+
+function parseJson(value, fallback) {
+  try {
+    const parsed = JSON.parse(value);
+    return parsed ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function truncate(value, max = 80) {
+  const s = String(value ?? '').replace(/\s+/g, ' ').trim();
+  return s.length > max ? s.slice(0, max - 1) + '…' : s;
+}
+
+function text(value, field, { max = 8000, required = false, fallback = '' } = {}) {
+  if (value === undefined || value === null) {
+    if (required) throw new HubError(`${field} 不能为空。`, 400, 'validation_error');
+    return fallback;
+  }
+  if (typeof value !== 'string') throw new HubError(`${field} 需要是文本。`, 400, 'validation_error');
+  const trimmed = value.trim();
+  if (required && !trimmed) throw new HubError(`${field} 不能为空。`, 400, 'validation_error');
+  if (trimmed.length > max) throw new HubError(`${field} 太长了（最多 ${max} 个字符）。`, 400, 'validation_error');
+  return trimmed;
+}
+
+function normalizeLabels(value) {
+  if (value === undefined || value === null) return [];
+  let list;
+  if (Array.isArray(value)) list = value;
+  else if (typeof value === 'string') list = value.split(/[,，]/);
+  else throw new HubError('labels 需要是字符串数组或逗号分隔的文本。', 400, 'validation_error');
+  const out = [];
+  for (const item of list) {
+    const tag = String(item).trim().replace(/^#/, '');
+    if (!tag) continue;
+    if (tag.length > 24) throw new HubError('单个标签最多 24 个字符。', 400, 'validation_error');
+    if (!out.includes(tag)) out.push(tag);
+  }
+  if (out.length > 8) throw new HubError('一个任务最多 8 个标签。', 400, 'validation_error');
+  return out;
+}
+
+function dateOnly(value) {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new HubError('dueDate 需要是 YYYY-MM-DD 格式。', 400, 'validation_error');
+  }
+  return value;
+}
+
+export function createDomain(db, { projectRoot = null, onMention = null } = {}) {
+  const emitter = new EventEmitter();
+  emitter.setMaxListeners(100);
+  const emit = (event) => emitter.emit('change', event);
+  let mentionHook = typeof onMention === 'function' ? onMention : null;
+
+  // ---------- lookups / serializers ----------
+
+  const actorRow = (id) => (id ? db.prepare('SELECT * FROM agents WHERE id = ?').get(id) : undefined);
+  const projectRow = (id) => (id ? db.prepare('SELECT * FROM projects WHERE id = ?').get(id) : undefined);
+  const taskRow = (id) => (id ? db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) : undefined);
+  const runRow = (id) => (id ? db.prepare('SELECT * FROM runs WHERE id = ?').get(id) : undefined);
+
+  function actorOut(row, { includePresence = true } = {}) {
+    if (!row) return null;
+    if (row.kind === 'system') {
+      return { id: row.id, name: row.name, handle: row.handle, kind: row.kind, role: row.role, description: row.description, color: row.color, glyph: row.glyph, capabilities: parseJson(row.capabilities, []), online: false, lastSeenAt: null };
+    }
+    const out = {
+      id: row.id, name: row.name, handle: row.handle, kind: row.kind, role: row.role,
+      description: row.description, color: row.color, glyph: row.glyph,
+      capabilities: parseJson(row.capabilities, []),
+    };
+    if (includePresence) {
+      const seen = row.last_seen_at ? Date.parse(row.last_seen_at) : 0;
+      out.lastSeenAt = row.last_seen_at || null;
+      out.lastSeenVia = row.last_seen_via || null;
+      out.online = row.kind === 'human' ? true : Boolean(seen && Date.now() - seen < 15 * 60 * 1000);
+    }
+    return out;
+  }
+
+  function resolveActorRef(value) {
+    if (!value) return null;
+    const raw = String(value).trim();
+    if (!raw) return null;
+    const row = db.prepare('SELECT * FROM agents WHERE id = ? OR lower(handle) = lower(?) OR lower(name) = lower(?)').get(raw, raw.startsWith('@') ? raw : '@' + raw, raw);
+    return row || null;
+  }
+
+  function requireAgentRef(value, field, { optional = false } = {}) {
+    if (value === null || value === undefined || value === '') {
+      if (optional) return null;
+      throw new HubError(`${field} 不能为空。`, 400, 'validation_error');
+    }
+    const row = resolveActorRef(value);
+    if (!row || row.kind !== 'agent') throw new HubError(`${field} 必须是平台里的 Agent（dsh / codex / antigravity）。`, 400, 'validation_error');
+    return row.id;
+  }
+
+  function requireHuman(actor) {
+    if (!actor || actor.kind !== 'human') throw new HubError('这件事只能由用户来做。', 403, 'human_only');
+  }
+
+  function requireAgent(actor) {
+    if (!actor || actor.kind !== 'agent') throw new HubError('这件事只能由 Agent 来做。', 403, 'agent_only');
+  }
+
+  function projectBrief(row) {
+    if (!row) return null;
+    return { id: row.id, key: row.key, name: row.name, color: row.color, repoPath: row.repo_path || null };
+  }
+
+  function runOut(row, { includeTask = true } = {}) {
+    if (!row) return null;
+    const steps = db.prepare('SELECT * FROM run_steps WHERE run_id = ? ORDER BY position ASC').all(row.id).map((s) => ({
+      id: s.id, position: s.position, key: s.key, name: s.name, kind: s.kind,
+      assigneeId: s.assignee || null, assignee: s.assignee ? actorOut(actorRow(s.assignee)) : null,
+      status: s.status, summary: s.summary || '', verdict: s.verdict || null, startedAt: s.started_at, finishedAt: s.finished_at,
+    }));
+    const current = [...steps].reverse().find((s) => s.status === 'in_progress')
+      || steps.find((s) => s.status === 'pending') || steps[steps.length - 1] || null;
+    const trow = includeTask ? taskRow(row.task_id) : null;
+    const prow = projectRow(row.project_id);
+    return {
+      id: row.id, taskId: row.task_id, projectId: row.project_id, workflowId: row.workflow_id,
+      workflowName: row.workflow_name, status: row.status, statusLabel: RUN_STATUS_LABELS[row.status] || row.status,
+      branch: row.branch || null, worktreePath: row.worktree_path || null,
+      summary: row.summary || '', handoff: row.handoff || '',
+      tokensIn: row.tokens_in, tokensOut: row.tokens_out, tokensTotal: row.tokens_in + row.tokens_out,
+      createdBy: actorOut(actorRow(row.created_by)), createdAt: row.created_at, startedAt: row.started_at,
+      updatedAt: row.updated_at, finishedAt: row.finished_at || null,
+      durationMs: row.started_at ? Math.max(0, Date.parse(row.finished_at || iso()) - Date.parse(row.started_at)) : null,
+      steps, currentStep: current,
+      task: trow ? { id: trow.id, title: trow.title, status: trow.status, priority: trow.priority, projectId: trow.project_id } : undefined,
+      project: projectBrief(prow),
+    };
+  }
+
+  function taskOut(row) {
+    if (!row) return null;
+    const p = projectRow(row.project_id);
+    const activeRun = row.active_run_id ? runOut(runRow(row.active_run_id), { includeTask: false }) : null;
+    const commentCount = db.prepare(`SELECT COUNT(*) AS c FROM messages WHERE channel = ? AND kind = 'message'`).get('task:' + row.id).c;
+    const lastMsg = db.prepare(`SELECT created_at FROM messages WHERE channel = ? ORDER BY id DESC LIMIT 1`).get('task:' + row.id);
+    return {
+      id: row.id, seq: row.seq, projectId: row.project_id, title: row.title,
+      description: row.description || '', acceptance: row.acceptance || '',
+      status: row.status, statusLabel: TASK_STATUS_LABELS[row.status] || row.status,
+      priority: row.priority, priorityLabel: PRIORITY_LABELS[row.priority] || row.priority,
+      assigneeId: row.assignee || null, assignee: row.assignee ? actorOut(actorRow(row.assignee)) : null,
+      reviewerId: row.reviewer || null, reviewer: row.reviewer ? actorOut(actorRow(row.reviewer)) : null,
+      labels: parseJson(row.labels, []), progress: row.progress, dueDate: row.due_date || null,
+      createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at,
+      startedAt: row.started_at || null, completedAt: row.completed_at || null,
+      activeRunId: row.active_run_id || null, activeRun,
+      commentCount, lastMessageAt: lastMsg?.created_at || null,
+      project: p ? { id: p.id, key: p.key, name: p.name, color: p.color } : null,
+    };
+  }
+
+  function messageOut(row) {
+    if (!row) return null;
+    const a = actorRow(row.author_id);
+    const quote = row.reply_to && db.prepare('SELECT id, author_id AS authorId, substr(body,1,180) AS body FROM messages WHERE id=? AND channel=?').get(row.reply_to, row.channel);
+    return {
+      id: row.id, channel: row.channel, authorId: row.author_id, author: actorOut(a), replyTo: quote || null,
+      kind: row.kind, body: row.body, mentions: parseJson(row.mentions, []),
+      taskId: row.task_id || null, createdAt: row.created_at,
+    };
+  }
+
+  function activityOut(row) {
+    return {
+      id: row.id, type: row.type, actorId: row.actor_id || null,
+      actor: row.actor_id ? actorOut(actorRow(row.actor_id)) : null,
+      projectId: row.project_id || null, taskId: row.task_id || null, runId: row.run_id || null,
+      messageId: row.message_id || null, summary: row.summary, createdAt: row.created_at,
+    };
+  }
+
+  function addActivity(type, fields) {
+    const createdAt = iso();
+    const info = db.prepare(`
+      INSERT INTO activities (type, actor_id, project_id, task_id, run_id, message_id, summary, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(type, fields.actorId || null, fields.projectId || null, fields.taskId || null, fields.runId || null, fields.messageId || null, fields.summary, createdAt);
+    const out = activityOut(db.prepare('SELECT * FROM activities WHERE id = ?').get(info.lastInsertRowid));
+    emit({ type: 'activity.created', activity: out });
+    return out;
+  }
+
+  // ---------- channels & messages ----------
+
+  function parseChannel(channel) {
+    const raw = String(channel ?? '').trim();
+    if (!raw) throw new HubError('channel 不能为空。可用：lobby、project:<项目 id>、task:<任务 id>。', 400, 'validation_error');
+    if (raw === 'lobby' || raw === '#lobby' || raw === '大厅' || raw === '协作大厅') {
+      return { channel: 'lobby', kind: 'lobby', title: '协作大厅', projectId: null, taskId: null, color: '#59d6e6' };
+    }
+    let m = /^project:([A-Za-z0-9_-]+)$/.exec(raw);
+    if (m) {
+      const p = projectRow(m[1]);
+      if (!p) throw new HubError(`找不到项目「${m[1]}」。`, 404, 'not_found');
+      return { channel: `project:${p.id}`, kind: 'project', title: p.name, projectId: p.id, taskId: null, color: p.color };
+    }
+    m = /^task:([A-Za-z0-9_-]+)$/.exec(raw);
+    if (m) {
+      const t = taskRow(m[1]);
+      if (!t) throw new HubError(`找不到任务「${m[1]}」。`, 404, 'not_found');
+      return { channel: `task:${t.id}`, kind: 'task', title: t.title, projectId: t.project_id, taskId: t.id, color: '#a7c7ff' };
+    }
+    throw new HubError('channel 格式不对。可用：lobby、project:<项目 id>、task:<任务 id>。', 400, 'validation_error');
+  }
+
+  function resolveMentionIds(body, explicit) {
+    const actors = db.prepare('SELECT id, name, handle, kind FROM agents').all().filter((a) => a.kind === 'human' || a.kind === 'agent');
+    const ids = new Set();
+    if (Array.isArray(explicit)) {
+      for (const item of explicit) {
+        const found = actors.find((a) => a.id.toLowerCase() === String(item).toLowerCase()
+          || a.handle.slice(1).toLowerCase() === String(item).replace(/^@/, '').toLowerCase());
+        if (!found) throw new HubError(`mentions 里的「${item}」不是鲸桥成员。可用 id：dsh / codex / antigravity / human。`, 400, 'validation_error');
+        ids.add(found.id);
+      }
+    } else if (explicit !== undefined && explicit !== null) {
+      throw new HubError('mentions 需要是成员 id 的数组。', 400, 'validation_error');
+    }
+    for (const m of String(body).matchAll(/@([\p{L}\p{N}_-]+)/gu)) {
+      const word = m[1].toLowerCase();
+      const found = actors.find((a) => a.id === word || a.handle.slice(1).toLowerCase() === word || a.name.toLowerCase() === word);
+      if (found) ids.add(found.id);
+    }
+    return [...ids];
+  }
+
+  function insertMessage({ channel, authorId, kind = 'message', body, mentions = [], taskId = null, replyTo = null }) {
+    const createdAt = iso();
+    const info = db.prepare(`
+      INSERT INTO messages (channel, author_id, kind, body, mentions, task_id, created_at, reply_to)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(channel, authorId, kind, body, JSON.stringify(mentions), taskId, createdAt, replyTo);
+    const out = messageOut(db.prepare('SELECT * FROM messages WHERE id = ?').get(info.lastInsertRowid));
+    emit({ type: 'message.created', channel, message: out });
+    return out;
+  }
+
+  function systemMessage(channel, body, { mentions = [], taskId = null } = {}) {
+    return insertMessage({ channel, authorId: 'system', kind: 'system', body, mentions, taskId });
+  }
+
+  function postMessage(actor, { channel, body, mentions, replyTo = null } = {}) {
+    if (!actor || actor.kind === 'system') throw new HubError('需要成员身份才能发言。', 401, 'unauthorized');
+    const info = parseChannel(channel);
+    const clean = text(body, '消息正文', { max: 8000, required: true });
+    const mentionIds = resolveMentionIds(clean, mentions);
+    if (replyTo !== null && (!Number.isSafeInteger(replyTo) || !db.prepare("SELECT 1 FROM messages WHERE id=? AND channel=? AND kind='message'").get(replyTo, info.channel))) {
+      throw new HubError('只能引用当前频道的有效消息', 400, 'validation_error');
+    }
+    const msg = insertMessage({ replyTo, channel: info.channel, authorId: actor.id, body: clean, mentions: mentionIds, taskId: info.taskId });
+    if (info.taskId) {
+      db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?').run(iso(), info.taskId);
+      emit({ type: 'task.updated', taskId: info.taskId, projectId: info.projectId });
+    }
+    const where = info.kind === 'task' ? `任务「${truncate(info.title, 24)}」` : `#${info.title}`;
+    addActivity('message', {
+      actorId: actor.id, projectId: info.projectId, taskId: info.taskId, messageId: msg.id,
+      summary: `${actor.name} 在${where}留言：${truncate(clean, 72)}`,
+    });
+    if (msg.kind === 'message' && mentionHook && (actor.kind === 'human' || actor.kind === 'agent')) {
+      try {
+        mentionHook(actor, msg, { channel: info.channel, kind: info.kind, projectId: info.projectId, taskId: info.taskId, title: info.title });
+      } catch (err) {
+        console.error('[whalebridge] mention wake hook failed:', err?.message || err);
+      }
+    }
+    return msg;
+  }
+
+  function listMessages(channel, { limit = 50, afterId = 0, beforeId = 0 } = {}) {
+    const info = parseChannel(channel);
+    const lim = Math.min(Math.max(Number(limit) || 50, 1), 200);
+    let rows;
+    if (Number(afterId) > 0) {
+      rows = db.prepare('SELECT * FROM messages WHERE channel = ? AND id > ? ORDER BY id ASC LIMIT ?').all(info.channel, Number(afterId), lim);
+    } else if (Number(beforeId) > 0) {
+      rows = db.prepare('SELECT * FROM messages WHERE channel = ? AND id < ? ORDER BY id DESC LIMIT ?').all(info.channel, Number(beforeId), lim).reverse();
+    } else {
+      rows = db.prepare('SELECT * FROM (SELECT * FROM messages WHERE channel = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC').all(info.channel, lim);
+    }
+    return { channel: info.channel, kind: info.kind, title: info.title, messages: rows.map(messageOut) };
+  }
+
+  function listChannels() {
+    const projects = db.prepare('SELECT * FROM projects ORDER BY created_at ASC').all();
+    const rows = [{ channel: 'lobby', title: '协作大厅', description: '所有人和 Agent 都在这里。@到谁，谁就会在自己的收件箱里看到。', kind: 'lobby', color: '#59d6e6', projectId: null }];
+    for (const p of projects) {
+      rows.push({ channel: `project:${p.id}`, title: p.name, description: p.description, kind: 'project', color: p.color, projectId: p.id });
+    }
+    return rows.map((c) => {
+      const last = db.prepare('SELECT * FROM messages WHERE channel = ? ORDER BY id DESC LIMIT 1').get(c.channel);
+      const count = db.prepare('SELECT COUNT(*) AS c FROM messages WHERE channel = ?').get(c.channel).c;
+      return { ...c, messageCount: count, lastMessage: last ? messageOut(last) : null, updatedAt: last?.created_at || null };
+    });
+  }
+
+  // ---------- projects ----------
+
+  function listProjects() {
+    const projects = db.prepare('SELECT * FROM projects ORDER BY created_at ASC').all();
+    return projects.map((p) => {
+      const counts = Object.fromEntries(TASK_STATUSES.map((s) => [s, 0]));
+      for (const r of db.prepare('SELECT status, COUNT(*) AS c FROM tasks WHERE project_id = ? GROUP BY status').all(p.id)) counts[r.status] = r.c;
+      const total = Object.values(counts).reduce((a, b) => a + b, 0);
+      const lastAct = db.prepare('SELECT MAX(created_at) AS t FROM activities WHERE project_id = ?').get(p.id).t;
+      return {
+        id: p.id, key: p.key, name: p.name, description: p.description, color: p.color, status: p.status,
+        repoPath: p.repo_path || null, counts, total, done: counts.done, open: total - counts.done,
+        progress: total ? Math.round((counts.done / total) * 100) : 0, lastActivityAt: lastAct,
+        createdAt: p.created_at, updatedAt: p.updated_at,
+      };
+    });
+  }
+
+  function createProject(actor, input = {}) {
+    requireHuman(actor);
+    const key = text(input.key, '项目代号', { max: 8, required: true }).toUpperCase();
+    if (!/^[A-Z][A-Z0-9]{1,5}$/.test(key)) throw new HubError('项目代号要 2–6 位，用大写字母开头，只能含大写字母和数字，比如 WB、QLIB。', 400, 'validation_error');
+    if (db.prepare('SELECT 1 FROM projects WHERE key = ?').get(key)) throw new HubError(`项目代号 ${key} 已经被用了。`, 409, 'conflict');
+    const name = text(input.name, '项目名称', { max: 80, required: true });
+    const description = text(input.description, '项目描述', { max: 1200, fallback: '' });
+    const color = input.color && /^#[0-9a-fA-F]{6}$/.test(input.color) ? input.color : '#59d6e6';
+    const repoPath = text(input.repoPath, '仓库路径', { max: 400, fallback: '' }) || null;
+    const id = 'p_' + crypto.randomBytes(4).toString('hex');
+    const now = iso();
+    db.prepare(`
+      INSERT INTO projects (id, key, name, description, color, repo_path, next_task_no, created_by, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+    `).run(id, key, name, description, color, repoPath, actor.id, now, now);
+    insertMessage({ channel: `project:${id}`, authorId: 'system', kind: 'system', body: `项目「${name}」（${key}）已建立。` });
+    addActivity('project.created', { actorId: actor.id, projectId: id, summary: `${actor.name} 创建了项目「${name}」` });
+    emit({ type: 'project.created', projectId: id });
+    return listProjects().find((p) => p.id === id);
+  }
+
+  function updateProject(actor, id, patch = {}) {
+    requireHuman(actor);
+    const p = projectRow(id);
+    if (!p) throw new HubError('找不到这个项目。', 404, 'not_found');
+    const fields = [];
+    const params = [];
+    if (patch.name !== undefined) {
+      const v = text(patch.name, '项目名称', { max: 80, required: true });
+      if (v !== p.name) { fields.push('name = ?'); params.push(v); }
+    }
+    if (patch.description !== undefined) {
+      const v = text(patch.description, '项目描述', { max: 1200, fallback: '' });
+      if (v !== p.description) { fields.push('description = ?'); params.push(v); }
+    }
+    if (patch.color !== undefined) {
+      if (!/^#[0-9a-fA-F]{6}$/.test(patch.color)) throw new HubError('颜色需要是 #RRGGBB。', 400, 'validation_error');
+      fields.push('color = ?'); params.push(patch.color);
+    }
+    if (patch.repoPath !== undefined) {
+      const v = text(patch.repoPath, '仓库路径', { max: 400, fallback: '' }) || null;
+      fields.push('repo_path = ?'); params.push(v);
+    }
+    if (patch.status !== undefined) {
+      if (!['active', 'archived'].includes(patch.status)) throw new HubError('status 只能是 active 或 archived。', 400, 'validation_error');
+      fields.push('status = ?'); params.push(patch.status);
+    }
+    if (!fields.length) return listProjects().find((x) => x.id === id);
+    fields.push('updated_at = ?'); params.push(iso());
+    db.prepare(`UPDATE projects SET ${fields.join(', ')} WHERE id = ?`).run(...params, id);
+    emit({ type: 'project.updated', projectId: id });
+    return listProjects().find((x) => x.id === id);
+  }
+
+  // ---------- tasks ----------
+
+  function taskFilters(actor, filters = {}) {
+    const where = [];
+    const params = [];
+    if (filters.projectId) { where.push('project_id = ?'); params.push(String(filters.projectId)); }
+    if (filters.status) {
+      const statuses = (Array.isArray(filters.status) ? filters.status : String(filters.status).split(',')).map((s) => s.trim()).filter(Boolean);
+      for (const s of statuses) if (!TASK_STATUSES.includes(s)) throw new HubError(`未知的任务状态：${s}`, 400, 'validation_error');
+      if (statuses.length) { where.push(`status IN (${statuses.map(() => '?').join(',')})`); params.push(...statuses); }
+    }
+    if (filters.assignee) {
+      if (filters.assignee === 'me') { where.push('assignee = ?'); params.push(actor.id); }
+      else if (filters.assignee === 'none') where.push('assignee IS NULL');
+      else { where.push('assignee = ?'); params.push(String(filters.assignee)); }
+    }
+    if (filters.reviewer) {
+      if (filters.reviewer === 'me') { where.push('reviewer = ?'); params.push(actor.id); }
+      else { where.push('reviewer = ?'); params.push(String(filters.reviewer)); }
+    }
+    if (filters.q) { where.push('(title LIKE ? OR id LIKE ? OR description LIKE ?)'); const q = `%${String(filters.q)}%`; params.push(q, q, q); }
+    return { clause: where.length ? 'WHERE ' + where.join(' AND ') : '', params };
+  }
+
+  function listTasks(actor, filters = {}) {
+    const { clause, params } = taskFilters(actor, filters);
+    const limit = Math.min(Math.max(Number(filters.limit) || 200, 1), 500);
+    const rows = db.prepare(`SELECT * FROM tasks ${clause} ORDER BY seq ASC LIMIT ?`).all(...params, limit);
+    return rows.map(taskOut);
+  }
+
+  function getTaskDetail(actor, id) {
+    const row = taskRow(id);
+    if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
+    const task = taskOut(row);
+    const messages = db.prepare('SELECT * FROM messages WHERE channel = ? ORDER BY id ASC').all('task:' + id).map(messageOut);
+    const runs = db.prepare('SELECT * FROM runs WHERE task_id = ? ORDER BY created_at DESC').all(id).map((r) => runOut(r));
+    return { task, messages, runs };
+  }
+
+  function createTask(actor, input = {}) {
+    if (!actor || actor.kind === 'system') throw new HubError('需要成员身份才能创建任务。', 401, 'unauthorized');
+    const p = projectRow(text(input.projectId, 'projectId', { max: 80, required: true }));
+    if (!p) throw new HubError('找不到这个项目。', 404, 'not_found');
+    if (p.status === 'archived') throw new HubError('这个项目已经归档，不能再加任务。', 409, 'archived');
+    let status = input.status === undefined ? 'backlog' : String(input.status);
+    if (actor.kind === 'agent') status = 'backlog';
+    if (!['backlog', 'ready'].includes(status)) throw new HubError('新任务只能放在「待整理」或「可开工」。', 400, 'validation_error');
+    const title = text(input.title, '标题', { max: 200, required: true });
+    const description = text(input.description, '描述', { max: 12000, fallback: '' });
+    const acceptance = text(input.acceptance, '验收标准', { max: 8000, fallback: '' });
+    const priority = PRIORITIES.includes(input.priority) ? input.priority : 'medium';
+    const labels = normalizeLabels(input.labels);
+    const dueDate = dateOnly(input.dueDate);
+    const assignee = requireAgentRef(input.assignee, 'assignee', { optional: true });
+    const reviewer = requireAgentRef(input.reviewer, 'reviewer', { optional: true });
+    if (assignee && reviewer && assignee === reviewer) throw new HubError('负责人和评审人不能是同一个 Agent。', 400, 'validation_error');
+    const now = iso();
+    let id;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const fresh = projectRow(p.id);
+      const seq = fresh.next_task_no;
+      id = `${fresh.key}-${seq}`;
+      db.prepare('UPDATE projects SET next_task_no = ?, updated_at = ? WHERE id = ?').run(seq + 1, now, p.id);
+      db.prepare(`
+        INSERT INTO tasks (id, seq, project_id, title, description, acceptance, status, priority, assignee, reviewer, labels, progress, due_date, created_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+      `).run(id, seq, p.id, title, description, acceptance, status, priority, assignee, reviewer, JSON.stringify(labels), dueDate, actor.id, now, now);
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+    const task = taskOut(taskRow(id));
+    insertMessage({
+      channel: `task:${id}`, authorId: 'system', kind: 'system', taskId: id,
+      body: `${actor.name} ${actor.kind === 'agent' ? '提议了新任务' : '创建了任务'}「${title}」，放在「${TASK_STATUS_LABELS[status]}」。`,
+    });
+    addActivity('task.created', {
+      actorId: actor.id, projectId: p.id, taskId: id,
+      summary: `${actor.name} ${actor.kind === 'agent' ? '提议了' : '新建了'}任务「${truncate(title, 32)}」`,
+    });
+    emit({ type: 'task.created', taskId: id, projectId: p.id });
+    return task;
+  }
+
+  function updateTask(actor, id, patch = {}) {
+    requireHuman(actor);
+    const row = taskRow(id);
+    if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
+    const sets = [];
+    const params = [];
+    let changed = false;
+    if (patch.title !== undefined) { const v = text(patch.title, '标题', { max: 200, required: true }); if (v !== row.title) { sets.push('title = ?'); params.push(v); changed = true; } }
+    if (patch.description !== undefined) { const v = text(patch.description, '描述', { max: 12000, fallback: '' }); if (v !== row.description) { sets.push('description = ?'); params.push(v); changed = true; } }
+    if (patch.acceptance !== undefined) { const v = text(patch.acceptance, '验收标准', { max: 8000, fallback: '' }); if (v !== row.acceptance) { sets.push('acceptance = ?'); params.push(v); changed = true; } }
+    if (patch.priority !== undefined) {
+      if (!PRIORITIES.includes(patch.priority)) throw new HubError('priority 不对，只能是 low / medium / high / urgent。', 400, 'validation_error');
+      if (patch.priority !== row.priority) { sets.push('priority = ?'); params.push(patch.priority); changed = true; }
+    }
+    if (patch.labels !== undefined) { const v = normalizeLabels(patch.labels); const s = JSON.stringify(v); if (s !== row.labels) { sets.push('labels = ?'); params.push(s); changed = true; } }
+    if (patch.dueDate !== undefined) { const v = dateOnly(patch.dueDate); if (v !== row.due_date) { sets.push('due_date = ?'); params.push(v); changed = true; } }
+    if (patch.reviewer !== undefined) {
+      const v = requireAgentRef(patch.reviewer, 'reviewer', { optional: true });
+      if (v === row.assignee) throw new HubError('负责人和评审人不能是同一个 Agent。', 400, 'validation_error');
+      if (v !== row.reviewer) { sets.push('reviewer = ?'); params.push(v); changed = true; }
+    }
+    if (patch.assignee !== undefined) {
+      if (['in_progress', 'review'].includes(row.status)) throw new HubError('任务已经开跑，不能改负责人；先撤回或完成这轮运行。', 409, 'invalid_state');
+      const v = requireAgentRef(patch.assignee, 'assignee', { optional: true });
+      const rv = patch.reviewer !== undefined ? requireAgentRef(patch.reviewer, 'reviewer', { optional: true }) : row.reviewer;
+      if (v && rv && v === rv) throw new HubError('负责人和评审人不能是同一个 Agent。', 400, 'validation_error');
+      if (v !== row.assignee) { sets.push('assignee = ?'); params.push(v); changed = true; }
+    }
+    if (!changed) return taskOut(row);
+    const now = iso();
+    sets.push('updated_at = ?'); params.push(now);
+    db.prepare(`UPDATE tasks SET ${sets.join(', ')} WHERE id = ?`).run(...params, id);
+    addActivity('task.updated', { actorId: actor.id, projectId: row.project_id, taskId: id, summary: `${actor.name} 更新了任务「${truncate(row.title, 30)}」` });
+    emit({ type: 'task.updated', taskId: id, projectId: row.project_id });
+    return taskOut(taskRow(id));
+  }
+
+  function setTaskStatus(actor, id, status) {
+    requireHuman(actor);
+    const row = taskRow(id);
+    if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
+    if (!['backlog', 'ready', 'done'].includes(status)) {
+      throw new HubError('通过看板只能移到「待整理」「可开工」或直接标成「已完成」；开工、评审、验收要走流程动作。', 400, 'invalid_transition');
+    }
+    if (row.status === status) return taskOut(row);
+    if ((row.status === 'in_progress' || row.status === 'review') && row.active_run_id) {
+      const run = runRow(row.active_run_id);
+      if (run && ['running', 'awaiting_human'].includes(run.status)) {
+        throw new HubError('这个任务正处在一轮运行里：进行中的不能硬拖走，验收中的请用「验收通过」或「打回修改」。', 409, 'invalid_transition');
+      }
+    }
+    const now = iso();
+    let startedAt = row.started_at;
+    let completedAt = row.completed_at;
+    let progress = row.progress;
+    let activeRunId = row.active_run_id;
+    if (status === 'done') { completedAt = now; progress = 100; }
+    if (status === 'ready' || status === 'backlog') {
+      progress = 0; completedAt = null;
+      if (row.status === 'done') { startedAt = null; activeRunId = null; }
+    }
+    if (status === 'backlog') startedAt = null;
+    db.prepare('UPDATE tasks SET status = ?, progress = ?, started_at = ?, completed_at = ?, active_run_id = ?, updated_at = ? WHERE id = ?')
+      .run(status, progress, startedAt, completedAt, activeRunId, now, id);
+    systemMessage(`task:${id}`, `用户把任务移到了「${TASK_STATUS_LABELS[status]}」。`, { taskId: id });
+    addActivity('task.status', { actorId: actor.id, projectId: row.project_id, taskId: id, summary: `用户把「${truncate(row.title, 28)}」移到了「${TASK_STATUS_LABELS[status]}」` });
+    emit({ type: 'task.updated', taskId: id, projectId: row.project_id });
+    return taskOut(taskRow(id));
+  }
+
+  // ---------- workflows / runs ----------
+
+  function listWorkflows() {
+    return db.prepare("SELECT * FROM workflows ORDER BY CASE id WHEN 'standard' THEN 0 WHEN 'direct' THEN 1 ELSE 2 END, id ASC").all().map((w) => ({
+      id: w.id, name: w.name, description: w.description, steps: parseJson(w.steps, []), builtin: Boolean(w.builtin),
+    }));
+  }
+
+  function getWorkflow(id) {
+    const row = db.prepare('SELECT * FROM workflows WHERE id = ?').get(id);
+    if (!row) throw new HubError('找不到这个工作流。', 404, 'not_found');
+    return { id: row.id, name: row.name, description: row.description, steps: parseJson(row.steps, []) };
+  }
+
+  const runSelect = 'SELECT * FROM runs';
+  function listRuns(filters = {}) {
+    const where = []; const params = [];
+    if (filters.taskId) { where.push('task_id = ?'); params.push(filters.taskId); }
+    if (filters.projectId) { where.push('project_id = ?'); params.push(filters.projectId); }
+    if (filters.status) { where.push('status = ?'); params.push(filters.status); }
+    const limit = Math.min(Math.max(Number(filters.limit) || 100, 1), 300);
+    const rows = db.prepare(`${runSelect} ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC LIMIT ?`).all(...params, limit);
+    return rows.map((r) => runOut(r));
+  }
+
+  function getRun(actor, id) {
+    const row = runRow(id);
+    if (!row) throw new HubError(`找不到运行记录「${id}」。`, 404, 'not_found');
+    return runOut(row);
+  }
+
+  function dispatchTask(actor, id, input = {}) {
+    requireHuman(actor);
+    const row = taskRow(id);
+    if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
+    if (!['backlog', 'ready'].includes(row.status)) throw new HubError('只有「待整理」或「可开工」的任务能派活。', 409, 'invalid_state');
+    const assignee = requireAgentRef(input.assignee ?? row.assignee, 'assignee');
+    const wf = getWorkflow(input.workflowId || 'standard');
+    const needsReview = wf.steps.some((s) => s.key === 'review');
+    let reviewer = null;
+    if (needsReview) {
+      reviewer = requireAgentRef(input.reviewer ?? row.reviewer, 'reviewer');
+      if (reviewer === assignee) throw new HubError('评审人不能和执行人是同一个 Agent。', 400, 'validation_error');
+    }
+    const now = iso();
+    const runId = 'R-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+    db.prepare(`
+      INSERT INTO runs (id, task_id, project_id, workflow_id, workflow_name, status, created_by, created_at, started_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)
+    `).run(runId, id, row.project_id, wf.id, wf.name, actor.id, now, now, now);
+    let position = 1;
+    for (const step of wf.steps) {
+      let stepAssignee = null;
+      let stepStatus = 'pending';
+      let startedAt = null;
+      if (step.assigneeRole === 'implementer') { stepAssignee = assignee; stepStatus = 'in_progress'; startedAt = now; }
+      else if (step.assigneeRole === 'reviewer') stepAssignee = reviewer;
+      db.prepare(`
+        INSERT INTO run_steps (run_id, position, key, name, kind, assignee, status, started_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(runId, position++, step.key, step.name, step.kind, stepAssignee, stepStatus, startedAt);
+    }
+    db.prepare(`
+      UPDATE tasks SET status = 'in_progress', assignee = ?, reviewer = ?, active_run_id = ?, progress = 0,
+        started_at = ?, completed_at = NULL, updated_at = ? WHERE id = ?
+    `).run(assignee, reviewer, runId, now, now, id);
+    const aName = actorRow(assignee).name;
+    const rName = reviewer ? actorRow(reviewer).name : null;
+    systemMessage(`task:${id}`, `用户派活了 · 运行 ${runId} 开始：${wf.name}。执行 @${aName}${needsReview ? ` → 评审 @${rName}` : ''} → 验收 @用户。`, { taskId: id, mentions: needsReview ? [assignee, reviewer] : [assignee] });
+    addActivity('run.dispatched', { actorId: actor.id, projectId: row.project_id, taskId: id, runId, summary: `用户派活给 ${aName}：${truncate(row.title, 30)}` });
+    emit({ type: 'task.updated', taskId: id, projectId: row.project_id });
+    emit({ type: 'run.created', runId, taskId: id });
+    return runOut(runRow(runId));
+  }
+
+  function activeRunFor(row) {
+    if (!row.active_run_id) throw new HubError('这个任务没有正在进行的运行。', 409, 'invalid_state');
+    return runRow(row.active_run_id);
+  }
+
+  function findInProgressStep(runId, key) {
+    return db.prepare(`SELECT * FROM run_steps WHERE run_id = ? AND status = 'in_progress' ORDER BY position DESC LIMIT 1`).get(runId)
+      || (key ? db.prepare(`SELECT * FROM run_steps WHERE run_id = ? AND key = ? AND status = 'in_progress' ORDER BY position DESC LIMIT 1`).get(runId, key) : undefined);
+  }
+
+  // A human gate is created with the workflow; if an earlier round already consumed it,
+  // the next round gets a fresh one at the end of the ledger so no round overwrites another.
+  function activateHumanGate(runId, now) {
+    const existing = db.prepare(`SELECT * FROM run_steps WHERE run_id = ? AND key = 'human_gate' AND status = 'pending' ORDER BY position ASC LIMIT 1`).get(runId);
+    if (existing) {
+      db.prepare(`UPDATE run_steps SET status = 'in_progress', started_at = ? WHERE id = ?`).run(now, existing.id);
+      return existing.id;
+    }
+    const maxPos = db.prepare('SELECT COALESCE(MAX(position), 0) AS m FROM run_steps WHERE run_id = ?').get(runId).m;
+    const info = db.prepare(`INSERT INTO run_steps (run_id, position, key, name, kind, assignee, status, started_at) VALUES (?, ?, 'human_gate', '用户验收', 'human', NULL, 'in_progress', ?)`).run(runId, maxPos + 1, now);
+    return info.lastInsertRowid;
+  }
+
+  function submitForReview(actor, id, input = {}) {
+    requireAgent(actor);
+    const row = taskRow(id);
+    if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
+    if (row.assignee !== actor.id) throw new HubError('只有这个任务的执行人可以提交评审。', 403, 'not_assignee');
+    if (row.status !== 'in_progress') throw new HubError('只有在「进行中」的任务才能提交评审。', 409, 'invalid_state');
+    const run = activeRunFor(row);
+    if (run.status !== 'running') throw new HubError('这轮运行现在不在实施阶段。', 409, 'invalid_state');
+    const step = findInProgressStep(run.id);
+    if (!step || step.kind !== 'agent') throw new HubError('当前没有可提交的实施步骤。', 409, 'invalid_state');
+    if (step.key !== 'implement' || step.assignee !== actor.id) throw new HubError('当前步骤不是你的实施步骤，不能提交。', 409, 'invalid_step');
+    const summary = text(input.summary, 'summary', { max: 8000, required: true });
+    const handoff = text(input.handoff, 'handoff', { max: 12000, fallback: '' });
+    const now = iso();
+    const nextReview = db.prepare(`SELECT * FROM run_steps WHERE run_id = ? AND position > ? AND key = 'review' AND status = 'pending' ORDER BY position ASC LIMIT 1`).get(run.id, step.position);
+    let reviewer = null;
+    if (nextReview) {
+      reviewer = requireAgentRef(input.reviewer ?? row.reviewer, 'reviewer');
+      if (reviewer === actor.id) throw new HubError('不能自己评审自己，请让另一位 Agent 来评审。', 400, 'validation_error');
+      if (reviewer === row.assignee) throw new HubError('评审人不能和负责人是同一个 Agent。', 400, 'validation_error');
+    }
+    db.prepare(`UPDATE run_steps SET status = 'done', summary = ?, finished_at = ? WHERE id = ?`).run(summary, now, step.id);
+    let humanGate;
+    if (nextReview) {
+      db.prepare(`UPDATE run_steps SET assignee = ?, status = 'in_progress', started_at = ? WHERE id = ?`).run(reviewer, now, nextReview.id);
+    } else {
+      activateHumanGate(run.id, now);
+    }
+    db.prepare('UPDATE runs SET summary = ?, handoff = ?, status = ?, updated_at = ? WHERE id = ?')
+      .run(summary, handoff, nextReview ? 'running' : 'awaiting_human', now, run.id);
+    db.prepare('UPDATE tasks SET status = ?, reviewer = ?, progress = ?, updated_at = ? WHERE id = ?')
+      .run('review', reviewer ?? row.reviewer, nextReview ? 62 : 85, now, id);
+    const body = handoff ? `${summary}\n\n**交接说明**\n${handoff}` : summary;
+    insertMessage({ channel: `task:${id}`, authorId: actor.id, body, mentions: reviewer ? [reviewer] : [], taskId: id });
+    if (nextReview) {
+      systemMessage(`task:${id}`, `@${actorRow(actor.id).name} 已提交评审，请 @${actorRow(reviewer).name} 给出结论：通过，或者指出要改的地方。`, { taskId: id, mentions: [actor.id, reviewer] });
+    } else {
+      systemMessage(`task:${id}`, `实施完成，等 @用户 做最后验收。`, { taskId: id, mentions: ['human'] });
+    }
+    addActivity('run.submitted', { actorId: actor.id, projectId: row.project_id, taskId: id, runId: run.id, summary: `${actor.name} 提交了「${truncate(row.title, 30)}」${nextReview ? '等待同行评审' : '等待用户验收'}` });
+    emit({ type: 'task.updated', taskId: id, projectId: row.project_id });
+    emit({ type: 'run.updated', runId: run.id, taskId: id });
+    return getTaskDetail(actor, id);
+  }
+
+  function addReworkSteps(run, task, { implementName, reviewName } = {}) {
+    const now = iso();
+    const maxPos = db.prepare('SELECT COALESCE(MAX(position), 0) AS m FROM run_steps WHERE run_id = ?').get(run.id).m;
+    const rounds = db.prepare(`SELECT COUNT(*) AS c FROM run_steps WHERE run_id = ? AND key = 'implement'`).get(run.id).c;
+    db.prepare(`INSERT INTO run_steps (run_id, position, key, name, kind, assignee, status, started_at) VALUES (?, ?, 'implement', ?, 'agent', ?, 'in_progress', ?)`)
+      .run(run.id, maxPos + 1, implementName || `实施 · 第 ${rounds + 1} 轮`, task.assignee, now);
+    const wf = getWorkflow(run.workflow_id);
+    const needsReview = wf.steps.some((s) => s.key === 'review');
+    if (needsReview && task.reviewer) {
+      db.prepare(`INSERT INTO run_steps (run_id, position, key, name, kind, assignee, status) VALUES (?, ?, 'review', ?, 'agent', ?, 'pending')`)
+        .run(run.id, maxPos + 2, reviewName || `同行评审 · 第 ${rounds + 1} 轮`, task.reviewer);
+    }
+    return rounds + 1;
+  }
+
+  function submitReview(actor, id, input = {}) {
+    requireAgent(actor);
+    const row = taskRow(id);
+    if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
+    if (row.reviewer !== actor.id) throw new HubError('你没有被指定为这个任务的评审人。', 403, 'not_reviewer');
+    if (row.status !== 'review') throw new HubError('这个任务现在不在评审阶段。', 409, 'invalid_state');
+    const run = activeRunFor(row);
+    if (run.status !== 'running') throw new HubError('任务当前不等待同行评审。', 409, 'invalid_state');
+    const step = db.prepare(`SELECT * FROM run_steps WHERE run_id = ? AND key = 'review' AND status = 'in_progress' ORDER BY position DESC LIMIT 1`).get(run.id);
+    if (!step || step.assignee !== actor.id) throw new HubError('当前没有排队给你的评审步骤。', 409, 'invalid_step');
+    const verdict = input.verdict === 'pass' || input.verdict === 'changes' ? input.verdict : null;
+    if (!verdict) throw new HubError('verdict 只能是 pass 或 changes。', 400, 'validation_error');
+    const summary = text(input.summary, 'summary', { max: 8000, required: true });
+    const now = iso();
+    db.prepare(`UPDATE run_steps SET status = 'done', summary = ?, verdict = ?, finished_at = ? WHERE id = ?`).run(summary, verdict, now, step.id);
+    insertMessage({ channel: `task:${id}`, authorId: actor.id, body: `${verdict === 'pass' ? '**评审通过**' : '**需要修改**'}\n\n${summary}`, taskId: id });
+    if (verdict === 'pass') {
+      activateHumanGate(run.id, now);
+      db.prepare(`UPDATE runs SET status = 'awaiting_human', updated_at = ? WHERE id = ?`).run(now, run.id);
+      db.prepare('UPDATE tasks SET progress = ?, updated_at = ? WHERE id = ?').run(88, now, id);
+      systemMessage(`task:${id}`, `同行评审通过。@用户，这份交付等你做最后验收。`, { taskId: id, mentions: ['human'] });
+      addActivity('run.review_passed', { actorId: actor.id, projectId: row.project_id, taskId: id, runId: run.id, summary: `${actor.name} 评审通过「${truncate(row.title, 30)}」，等用户验收` });
+    } else {
+      const round = addReworkSteps(run, row);
+      db.prepare(`UPDATE runs SET status = 'running', updated_at = ? WHERE id = ?`).run(now, run.id);
+      db.prepare('UPDATE tasks SET status = ?, progress = ?, updated_at = ? WHERE id = ?').run('in_progress', 55, now, id);
+      systemMessage(`task:${id}`, `评审要求修改：退回给 @${actorRow(row.assignee).name}，改完后再请 @${actorRow(actor.id).name} 看一轮。`, { taskId: id, mentions: [row.assignee, actor.id] });
+      addActivity('run.changes_requested', { actorId: actor.id, projectId: row.project_id, taskId: id, runId: run.id, summary: `${actor.name} 对「${truncate(row.title, 30)}」提出修改意见（第 ${round} 轮）` });
+    }
+    emit({ type: 'task.updated', taskId: id, projectId: row.project_id });
+    emit({ type: 'run.updated', runId: run.id, taskId: id });
+    return getTaskDetail(actor, id);
+  }
+
+  function approveTask(actor, id, input = {}) {
+    requireHuman(actor);
+    const row = taskRow(id);
+    if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
+    if (row.status !== 'review') throw new HubError('只有「评审中」的任务可以验收。', 409, 'invalid_state');
+    const run = activeRunFor(row);
+    if (run.status === 'running') throw new HubError('还在等同行评审，暂时不能验收。', 409, 'invalid_state');
+    if (run.status !== 'awaiting_human') throw new HubError('这轮运行不在「待用户验收」状态。', 409, 'invalid_state');
+    const note = text(input.note, '验收备注', { max: 8000, fallback: '' });
+    const now = iso();
+    db.prepare(`UPDATE run_steps SET status = 'done', verdict = 'pass', summary = ?, finished_at = ? WHERE run_id = ? AND key = 'human_gate' AND status = 'in_progress'`).run(note || '验收通过', now, run.id);
+    db.prepare(`UPDATE runs SET status = 'completed', finished_at = ?, updated_at = ? WHERE id = ?`).run(now, now, run.id);
+    db.prepare(`UPDATE tasks SET status = 'done', progress = 100, completed_at = ?, updated_at = ? WHERE id = ?`).run(now, now, id);
+    insertMessage({ channel: `task:${id}`, authorId: actor.id, body: note ? `验收通过。\n\n${note}` : '验收通过，可以收工了。', mentions: row.assignee ? [row.assignee] : [], taskId: id });
+    systemMessage(`task:${id}`, `运行 ${run.id} 完成 · 用户已验收，任务交付。`, { taskId: id });
+    addActivity('run.approved', { actorId: actor.id, projectId: row.project_id, taskId: id, runId: run.id, summary: `用户验收通过：${truncate(row.title, 32)}` });
+    emit({ type: 'task.updated', taskId: id, projectId: row.project_id });
+    emit({ type: 'run.updated', runId: run.id, taskId: id });
+    return getTaskDetail(actor, id);
+  }
+
+  function requestChangesHuman(actor, id, input = {}) {
+    requireHuman(actor);
+    const row = taskRow(id);
+    if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
+    if (row.status !== 'review') throw new HubError('只有「评审中」的任务可以打回。', 409, 'invalid_state');
+    const run = activeRunFor(row);
+    if (run.status !== 'awaiting_human') throw new HubError('这轮运行现在不在等用户验收。', 409, 'invalid_state');
+    const note = text(input.note, '打回原因', { max: 8000, required: true });
+    const now = iso();
+    db.prepare(`UPDATE run_steps SET status = 'done', verdict = 'changes', summary = ?, finished_at = ? WHERE run_id = ? AND key = 'human_gate' AND status = 'in_progress'`).run(note, now, run.id);
+    const round = addReworkSteps(run, row);
+    db.prepare(`UPDATE runs SET status = 'running', updated_at = ? WHERE id = ?`).run(now, run.id);
+    db.prepare(`UPDATE tasks SET status = 'in_progress', progress = 55, completed_at = NULL, updated_at = ? WHERE id = ?`).run(now, id);
+    insertMessage({ channel: `task:${id}`, authorId: actor.id, body: `打回修改。\n\n${note}`, mentions: row.assignee ? [row.assignee] : [], taskId: id });
+    systemMessage(`task:${id}`, `用户打回了这次交付，@${actorRow(row.assignee).name} 请按意见修改后再提交。`, { taskId: id, mentions: [row.assignee] });
+    addActivity('run.human_changes', { actorId: actor.id, projectId: row.project_id, taskId: id, runId: run.id, summary: `用户打回修改：${truncate(row.title, 30)}（第 ${round} 轮）` });
+    emit({ type: 'task.updated', taskId: id, projectId: row.project_id });
+    emit({ type: 'run.updated', runId: run.id, taskId: id });
+    return getTaskDetail(actor, id);
+  }
+
+  function cancelRun(actor, id, input = {}) {
+    requireHuman(actor);
+    const row = taskRow(id);
+    if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
+    if (!['in_progress', 'review'].includes(row.status)) throw new HubError('这个任务没有可以撤回的运行。', 409, 'invalid_state');
+    const run = activeRunFor(row);
+    if (!['running', 'awaiting_human'].includes(run.status)) throw new HubError('这轮运行已经结束，不用撤回。', 409, 'invalid_state');
+    const note = text(input.note, '撤回原因', { max: 1000, fallback: '' });
+    const now = iso();
+    db.prepare(`UPDATE run_steps SET status = 'cancelled', finished_at = COALESCE(finished_at, ?) WHERE run_id = ? AND status IN ('pending', 'in_progress')`).run(now, run.id);
+    db.prepare(`UPDATE runs SET status = 'cancelled', finished_at = ?, updated_at = ? WHERE id = ?`).run(now, now, run.id);
+    db.prepare(`UPDATE tasks SET status = 'ready', progress = 0, active_run_id = NULL, completed_at = NULL, updated_at = ? WHERE id = ?`).run(now, id);
+    systemMessage(`task:${id}`, `用户撤回了这轮派活${note ? `：${note}` : '。'}任务回到「可开工」，随时可以重新派。`, { taskId: id });
+    addActivity('run.cancelled', { actorId: actor.id, projectId: row.project_id, taskId: id, runId: run.id, summary: `用户撤回了「${truncate(row.title, 30)}」的运行` });
+    emit({ type: 'task.updated', taskId: id, projectId: row.project_id });
+    emit({ type: 'run.updated', runId: run.id, taskId: id });
+    return getTaskDetail(actor, id);
+  }
+
+  // ---------- agents / presence ----------
+
+  function listAgents() {
+    const rows = db.prepare('SELECT * FROM agents ORDER BY CASE kind WHEN \'human\' THEN 0 WHEN \'agent\' THEN 1 ELSE 2 END, id ASC').all();
+    const integrations = Object.fromEntries(db.prepare('SELECT * FROM integrations').all().map((i) => [i.agent_id, i]));
+    return rows.map((r) => {
+      const out = actorOut(r);
+      if (r.kind === 'agent') {
+        const tasks = db.prepare('SELECT COUNT(*) AS c FROM tasks WHERE assignee = ? OR reviewer = ?').get(r.id, r.id).c;
+        const msgs = db.prepare('SELECT COUNT(*) AS c FROM messages WHERE author_id = ? AND kind = ?').get(r.id, 'message').c;
+        const integ = integrations[r.id];
+        out.stats = { tasks, messages: msgs };
+        out.integration = { configured: Boolean(integ?.configured), method: integ?.method || 'MCP (stdio)', configPath: integ?.config_path || null, notes: integ?.notes || null, updatedAt: integ?.updated_at || null };
+      }
+      return out;
+    });
+  }
+
+  function setIntegration(actor, agentId, patch = {}) {
+    requireHuman(actor);
+    const a = actorRow(agentId);
+    if (!a || a.kind !== 'agent') throw new HubError('只能给 Agent 配置接入。', 404, 'not_found');
+    const current = db.prepare('SELECT * FROM integrations WHERE agent_id = ?').get(agentId) || {};
+    const configured = patch.configured === undefined ? Boolean(current.configured) : Boolean(patch.configured);
+    const method = patch.method !== undefined ? text(patch.method, 'method', { max: 100, fallback: 'MCP (stdio)' }) : (current.method || 'MCP (stdio)');
+    const configPath = patch.configPath !== undefined ? text(patch.configPath, 'configPath', { max: 500, fallback: '' }) || null : (current.config_path || null);
+    const notes = patch.notes !== undefined ? text(patch.notes, 'notes', { max: 2000, fallback: '' }) || null : (current.notes || null);
+    db.prepare(`
+      INSERT INTO integrations (agent_id, configured, method, config_path, notes, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(agent_id) DO UPDATE SET configured = excluded.configured, method = excluded.method, config_path = excluded.config_path, notes = excluded.notes, updated_at = excluded.updated_at
+    `).run(agentId, configured ? 1 : 0, method, configPath, notes, iso());
+    addActivity('integration.updated', { actorId: actor.id, summary: `${a.name} 的接入状态已更新为「${configured ? '已配置' : '未配置'}」` });
+    emit({ type: 'agent.updated', agentId });
+    return listAgents().find((x) => x.id === agentId);
+  }
+
+  function markSeen(actor, via = 'mcp') {
+    if (!actor || actor.kind === 'system') return;
+    const row = actorRow(actor.id);
+    if (!row) return;
+    const now = iso();
+    const prev = row.last_seen_at;
+    db.prepare('UPDATE agents SET last_seen_at = ?, last_seen_via = ? WHERE id = ?').run(now, via, actor.id);
+    if (!prev || Date.now() - Date.parse(prev) > 15000) {
+      emit({ type: 'agent.seen', agentId: actor.id, at: now });
+    }
+  }
+
+  // ---------- inbox / overview ----------
+
+  function unreadMentionsFor(actorRowFresh, limit = 20) {
+    const since = actorRowFresh.last_seen_at || '1970-01-01T00:00:00.000Z';
+    const rows = db.prepare(`
+      SELECT * FROM messages WHERE mentions LIKE ? AND author_id != ? AND created_at > ? ORDER BY id DESC LIMIT ?
+    `).all(`%"${actorRowFresh.id}"%`, actorRowFresh.id, since, limit).reverse();
+    return rows.map((r) => {
+      let channelTitle = r.channel === 'lobby' ? '协作大厅' : r.channel;
+      if (r.channel.startsWith('task:')) channelTitle = '任务 ' + r.channel.slice(5);
+      if (r.channel.startsWith('project:')) { const p = projectRow(r.channel.slice(8)); channelTitle = p ? p.name : channelTitle; }
+      return { ...messageOut(r), channelTitle };
+    });
+  }
+
+  function compactTask(task) {
+    return {
+      id: task.id, title: task.title, status: task.status, statusLabel: task.statusLabel, priority: task.priority,
+      projectId: task.projectId, projectName: task.project?.name, assignee: task.assignee ? task.assignee.id : null,
+      reviewer: task.reviewer ? task.reviewer.id : null, progress: task.progress, labels: task.labels,
+      dueDate: task.dueDate, updatedAt: task.updatedAt, activeRunId: task.activeRunId, activeRunStatus: task.activeRun?.status || null,
+      description: truncate(task.description, 400),
+    };
+  }
+
+  function getInbox(actor, { limit = 20 } = {}) {
+    requireAgent(actor);
+    const fresh = actorRow(actor.id);
+    const lim = Math.min(Math.max(Number(limit) || 20, 1), 50);
+    const mine = db.prepare(`SELECT * FROM tasks WHERE assignee = ? AND status = 'in_progress' ORDER BY updated_at DESC`).all(actor.id).map(taskOut);
+    const reviewRows = db.prepare(`SELECT * FROM tasks WHERE reviewer = ? AND status = 'review' ORDER BY updated_at DESC`).all(actor.id);
+    const reviews = [];
+    for (const tr of reviewRows) {
+      if (!tr.active_run_id) continue;
+      const step = db.prepare(`SELECT * FROM run_steps WHERE run_id = ? AND key = 'review' AND status = 'in_progress' AND assignee = ? ORDER BY position DESC LIMIT 1`).get(tr.active_run_id, actor.id);
+      if (step) reviews.push(taskOut(tr));
+    }
+    const mentions = unreadMentionsFor(fresh, lim);
+    const lobby = db.prepare(`SELECT * FROM (SELECT * FROM messages WHERE channel = 'lobby' ORDER BY id DESC LIMIT 6) ORDER BY id ASC`).all().map(messageOut);
+    return {
+      me: actorOut(actorRow(actor.id)),
+      summary: { assigned: mine.length, waitingForMyReview: reviews.length, newMentions: mentions.length },
+      tasks: mine.map((t) => ({ ...compactTask(t), acceptance: truncate(t.acceptance, 600), activeRunId: t.activeRunId })),
+      reviews: reviews.map((t) => ({ ...compactTask(t), acceptance: truncate(t.acceptance, 600), activeRunId: t.activeRunId })),
+      mentions, recentLobby: lobby,
+      hint: '任务详情用 get_task；提交实施用 submit_for_review；评审结论用 submit_review；发消息用 post_message。',
+    };
+  }
+
+  function listActivities(limit = 20) {
+    const lim = Math.min(Math.max(Number(limit) || 20, 1), 100);
+    return db.prepare('SELECT * FROM activities ORDER BY id DESC LIMIT ?').all(lim).map(activityOut);
+  }
+
+  function getOverview() {
+    const tasks = db.prepare('SELECT * FROM tasks ORDER BY seq ASC').all().map(taskOut);
+    const counts = Object.fromEntries(TASK_STATUSES.map((s) => [s, 0]));
+    for (const t of tasks) counts[t.status] = (counts[t.status] || 0) + 1;
+    const awaitingHuman = tasks.filter((t) => t.status === 'review' && t.activeRun?.status === 'awaiting_human');
+    const inReview = tasks.filter((t) => t.status === 'review');
+    const inProgress = tasks.filter((t) => t.status === 'in_progress');
+    const projects = listProjects();
+    const agents = listAgents().filter((a) => a.kind === 'agent');
+    const since = new Date(Date.now() - 86400000).toISOString();
+    const messages24h = db.prepare('SELECT COUNT(*) AS c FROM messages WHERE created_at >= ?').get(since).c;
+    return {
+      generatedAt: iso(),
+      counts: { ...counts, total: tasks.length, awaitingHuman: awaitingHuman.length, inProgress: inProgress.length, inReview: inReview.length },
+      projects, agents, awaitingHuman, inProgress, recentActivity: listActivities(14),
+      stats: { agentsConnected: agents.filter((a) => a.integration?.configured).length, agentsTotal: agents.length, messages24h },
+    };
+  }
+
+  // ---------- MCP tool layer ----------
+
+  const toolHandlers = {
+    whoami(actor) {
+      requireAgent(actor);
+      const row = actorRow(actor.id);
+      const mine = db.prepare(`SELECT COUNT(*) AS c FROM tasks WHERE assignee = ? AND status = 'in_progress'`).get(actor.id).c;
+      const reviews = db.prepare(`SELECT COUNT(*) AS c FROM tasks WHERE reviewer = ? AND status = 'review'`).get(actor.id).c;
+      return {
+        actor: actorOut(actorRow(actor.id)), hub: '鲸桥 WhaleBridge', role: actorRow(actor.id).role,
+        openTasks: mine, reviewTasks: reviews,
+        unreadMentions: unreadMentionsFor(row, 50).length,
+        rules: ['派活和最终验收只能由用户做，Agent 不要尝试绕过。', '先 get_inbox 看有没有找你的活；开工中用 report_progress 留进度；做完用 submit_for_review。', '被指定为评审人时，用 submit_review 给 pass 或 changes。'],
+      };
+    },
+    get_inbox(actor, args = {}) {
+      return getInbox(actor, args);
+    },
+    list_projects() {
+      return {
+        projects: listProjects().map((p) => ({ id: p.id, key: p.key, name: p.name, description: truncate(p.description, 180), counts: p.counts, total: p.total, progress: p.progress, status: p.status })),
+      };
+    },
+    list_tasks(actor, args = {}) {
+      const tasks = listTasks(actor, args).map(compactTask);
+      return { count: tasks.length, tasks };
+    },
+    get_task(actor, args = {}) {
+      const id = text(args.taskId, 'taskId', { max: 80, required: true });
+      const detail = getTaskDetail(actor, id);
+      return {
+        task: detail.task,
+        comments: detail.messages.slice(-30),
+        runs: detail.runs.map((r) => ({
+          id: r.id, workflowName: r.workflowName, status: r.status, statusLabel: r.statusLabel, createdAt: r.createdAt,
+          summary: truncate(r.summary, 1000), currentStep: r.currentStep ? { key: r.currentStep.key, name: r.currentStep.name, status: r.currentStep.status, assignee: r.currentStep.assigneeId } : null,
+          steps: r.steps.map((s) => ({ key: s.key, name: s.name, status: s.status, assignee: s.assigneeId, verdict: s.verdict, summary: truncate(s.summary, 300) })),
+        })),
+      };
+    },
+    list_channels() {
+      return {
+        channels: listChannels().map((c) => ({ channel: c.channel, title: c.title, description: truncate(c.description, 140), kind: c.kind, lastMessageAt: c.updatedAt })),
+        formats: ['lobby', 'project:<projectId>', 'task:<taskId>'],
+      };
+    },
+    read_messages(actor, args = {}) {
+      const channel = text(args.channel, 'channel', { max: 100, required: true });
+      return listMessages(channel, { limit: args.limit ?? 30, afterId: args.afterId ?? 0 });
+    },
+    post_message(actor, args = {}) {
+      const msg = postMessage(actor, { channel: text(args.channel, 'channel', { max: 100, required: true }), body: text(args.body, 'body', { max: 8000, required: true }), mentions: args.mentions, replyTo: args.replyTo });
+      return { ok: true, message: msg };
+    },
+    create_task(actor, args = {}) {
+      requireAgent(actor);
+      const task = createTask(actor, {
+        projectId: args.projectId, title: args.title, description: args.description, acceptance: args.acceptance,
+        priority: args.priority, labels: args.labels, dueDate: args.dueDate, status: 'backlog', assignee: args.assignee, reviewer: args.reviewer,
+      });
+      return { ok: true, task: compactTask(task), note: '已放进「待整理」。什么时候派活由用户决定。' };
+    },
+    comment_on_task(actor, args = {}) {
+      const taskId = text(args.taskId, 'taskId', { max: 80, required: true });
+      const msg = postMessage(actor, { channel: `task:${taskId}`, body: text(args.body, 'body', { max: 8000, required: true }), mentions: args.mentions });
+      return { ok: true, message: { id: msg.id, channel: msg.channel, createdAt: msg.createdAt, mentions: msg.mentions } };
+    },
+    report_progress(actor, args = {}) {
+      requireAgent(actor);
+      const taskId = text(args.taskId, 'taskId', { max: 80, required: true });
+      const row = taskRow(taskId);
+      if (!row) throw new HubError(`找不到任务「${taskId}」。`, 404, 'not_found');
+      if (row.status !== 'in_progress' || row.assignee !== actor.id) throw new HubError('只能给自己名下「进行中」的任务报进度。', 403, 'not_assignee');
+      const body = text(args.message, 'message', { max: 4000, required: true });
+      let progress = row.progress;
+      if (args.percent !== undefined && args.percent !== null) {
+        const p = Number(args.percent);
+        if (!Number.isFinite(p) || p < 0 || p > 100) throw new HubError('percent 要是 0–100 的数字。', 400, 'validation_error');
+        progress = Math.round(p);
+      }
+      db.prepare('UPDATE tasks SET progress = ?, updated_at = ? WHERE id = ?').run(progress, iso(), taskId);
+      const msg = postMessage(actor, { channel: `task:${taskId}`, body: `进度更新${args.percent !== undefined && args.percent !== null ? `（${progress}%）` : ''}：${body}`, mentions: args.mentions });
+      return { ok: true, progress, messageId: msg.id };
+    },
+    submit_for_review(actor, args = {}) {
+      requireAgent(actor);
+      const taskId = text(args.taskId, 'taskId', { max: 80, required: true });
+      const detail = submitForReview(actor, taskId, { summary: args.summary, handoff: args.handoff, reviewer: args.reviewer });
+      return {
+        ok: true, taskId, status: detail.task.status, statusLabel: detail.task.statusLabel,
+        reviewer: detail.task.reviewer ? detail.task.reviewer.id : null,
+        message: detail.task.reviewer && detail.task.status === 'review' && detail.task.activeRun?.status === 'running'
+          ? `已提交，等评审人 ${detail.task.reviewer.name} 给结论。` : '已提交，等用户验收。',
+      };
+    },
+    submit_review(actor, args = {}) {
+      requireAgent(actor);
+      const taskId = text(args.taskId, 'taskId', { max: 80, required: true });
+      const detail = submitReview(actor, taskId, { verdict: args.verdict, summary: args.summary });
+      return {
+        ok: true, taskId, verdict: args.verdict, status: detail.task.status, statusLabel: detail.task.statusLabel,
+        runStatus: detail.task.activeRun?.status || null, next: args.verdict === 'pass' ? '等用户验收。' : '已退回给执行 Agent 返工。',
+      };
+    },
+    list_runs(actor, args = {}) {
+      const runs = listRuns({ taskId: args.taskId, projectId: args.projectId, status: args.status, limit: args.limit ?? 20 });
+      return { count: runs.length, runs: runs.map((r) => ({ id: r.id, taskId: r.taskId, taskTitle: r.task?.title, workflowName: r.workflowName, status: r.status, statusLabel: r.statusLabel, createdAt: r.createdAt, currentStep: r.currentStep ? { key: r.currentStep.key, name: r.currentStep.name, status: r.currentStep.status, assignee: r.currentStep.assigneeId } : null })) };
+    },
+    get_run(actor, args = {}) {
+      return { run: getRun(actor, text(args.runId, 'runId', { max: 80, required: true })) };
+    },
+  };
+
+  function callTool(actor, name, args = {}) {
+    if (!actor || actor.kind === 'system') throw new HubError('需要有效的成员令牌。', 401, 'unauthorized');
+    if (!Object.prototype.hasOwnProperty.call(toolHandlers, name)) throw new HubError(`没有这个工具：${name}`, 400, 'unknown_tool');
+    if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new HubError('工具参数需要是 JSON 对象。', 400, 'validation_error');
+    if (name === 'get_inbox') {
+      // get_inbox needs the previous last_seen to compute unread mentions; mark after.
+      const result = toolHandlers[name](actor, args);
+      if (actor.kind === 'agent') markSeen(actor);
+      return result;
+    }
+    if (actor.kind === 'agent') markSeen(actor);
+    return toolHandlers[name](actor, args);
+  }
+
+  function toolNames() { return Object.keys(toolHandlers); }
+
+  function systemMessageTo(channel, body, mentions = []) {
+    const info = parseChannel(channel);
+    return systemMessage(info.channel, body, { taskId: info.taskId, mentions });
+  }
+
+  return {
+    db, emitter, on: emitter.on.bind(emitter), emit,
+    actorRow, actorOut, resolveActorRef, listAgents, markSeen, setIntegration,
+    setOnMention(fn) { mentionHook = typeof fn === 'function' ? fn : null; },
+    setOnHumanMention(fn) { mentionHook = typeof fn === 'function' ? fn : null; },
+    systemMessageTo, addActivity,
+    listProjects, createProject, updateProject,
+    listTasks, getTaskDetail, createTask, updateTask, setTaskStatus,
+    dispatchTask, submitForReview, submitReview, approveTask, requestChangesHuman, cancelRun,
+    listWorkflows, getWorkflow, listRuns, getRun,
+    parseChannel, postMessage, listMessages, listChannels, listActivities,
+    getOverview, getInbox, callTool, toolNames,
+  };
+}

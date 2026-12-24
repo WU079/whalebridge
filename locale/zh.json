@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "鲸桥 · 多 Agent 协作工作台",
+    "description": "启动本机鲸桥工作台（http://127.0.0.1:8790），并注册 15 个 MCP 工具：让 DSH 与 Codex、Antigravity 共用项目、任务、收件箱、消息和同行评审。派活、撤回和最终验收只由用户操作；数据保存在 ~/.dsh/whalebridge，带登录令牌的入口文件是该目录下的 entry-url.txt。"
+  }
+}
