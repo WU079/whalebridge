@@ -76,7 +76,7 @@ Antigravity 的全局 stdio MCP 配置一般在 `~/.gemini/config/mcp_config.jso
 
 把路径替换成你的鲸桥目录；如数据目录不在仓库默认的 `data/`，可通过 `env` 设置 `WHALE_HUB_DATA` 或加 `--data-dir`。修改后重启 MCP server / 新建对话。
 
-**@ 唤醒** 通过当前运行的 Antigravity 桌面 hub 调 `language_server.exe agentapi new-conversation --model=flash --title=鲸桥唤醒\ ·\ <名字> -- <prompt>`；桌面端没有运行就会失败并在频道说明。它目前没有外层系统级沙盒，权限靠工作目录提示词和 Antigravity 自身工具约束，请不要让它访问不可信目录。`WHALE_ANTIGRAVITY_MODEL` 可换模型（默认 `flash`），`WHALE_ANTIGRAVITY_LS_EXE` 可指定可执行文件。
+**@ 唤醒** 通过当前运行的 Antigravity 桌面 hub 调 `language_server.exe agentapi`，按 `task:<任务号>` 或频道（`lobby` / `project:<id>`）固定会话：第一次唤醒 `new-conversation --model=flash --title=鲸桥唤醒\ ·\ WB-6 -- <prompt>` 并记进 `wake_conversations`；之后先 `get-conversation-metadata <cid>` 校验，再 `send-message -- <cid> <prompt>` 投进同一窗口（不带 `--as-user`）。旧会话不存在/已关闭或发送失败会自动回退新建并刷新映射；`POST /api/wake/conversations/reset`（仅用户）可忘掉某条映射。桌面端没有运行就会失败并在频道说明。它目前没有外层系统级沙盒，权限靠工作目录提示词和 Antigravity 自身工具约束，请不要让它访问不可信目录。`WHALE_ANTIGRAVITY_MODEL` 可换模型（默认 `flash`），`WHALE_ANTIGRAVITY_LS_EXE` 可指定可执行文件。
 
 ## 4. 自动唤醒机器配置（可选，按需设置）
 
@@ -99,7 +99,7 @@ Antigravity 的全局 stdio MCP 配置一般在 `~/.gemini/config/mcp_config.jso
 | `WHALE_WAKE_DSH_PERMISSION` | DSH 唤醒权限模式；唤醒默认 `workspace-write`，可改 `read-only` |
 | `WHALE_WAKE_MAX_DEPTH` | 接力最大深度，默认 3，可设 0–8 |
 | `WHALE_WAKE_TIMEOUT_MS` / `WHALE_WAKE_DSH_TIMEOUT_MS` / `WHALE_WAKE_CODEX_TIMEOUT_MS` | 唤醒超时；DSH/Codex 默认 600 秒，可设 1 秒–1 小时 |
-| `WHALE_WAKE_ANTIGRAVITY_TIMEOUT_MS` | new-conversation API 超时，默认 25 秒 |
+| `WHALE_WAKE_ANTIGRAVITY_TIMEOUT_MS` | Antigravity 单次唤醒（校验旧会话 + 复用/新建）总超时，默认 25 秒 |
 
 ## 5. @ 唤醒规则速览
 

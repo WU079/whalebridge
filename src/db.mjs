@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const SCHEMA_VERSION = '4';
+export const SCHEMA_VERSION = '5';
 
 export const ACTORS = [
   {
@@ -221,6 +221,15 @@ function migrate(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_wake_agent_status ON wake_jobs(agent_id, status, id);
     CREATE INDEX IF NOT EXISTS idx_wake_created ON wake_jobs(id);
+    CREATE TABLE IF NOT EXISTS wake_conversations (
+      agent_id TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      conversation_id TEXT NOT NULL,
+      title TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (agent_id, scope)
+    );
   `);
 
   const now = new Date().toISOString();

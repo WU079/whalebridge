@@ -226,6 +226,7 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
         counts: summary.counts,
         stats: summary.stats,
         wake: wake.getConfig(),
+        wakeConversations: wake.listConversations(50),
         paths: { root: ROOT, mcpScript: path.join(ROOT, 'src', 'mcp.mjs'), dshBundle: path.join(ROOT, 'integrations', 'dsh-mcp'), dataDir: dataAbs },
       });
       return;
@@ -251,6 +252,11 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
       for (const key of ['enabled', 'coordinator', 'agentWake']) if (Object.prototype.hasOwnProperty.call(body, key)) patch[key] = body[key];
       if (!Object.keys(patch).length) throw new HubError('至少要提供 enabled / coordinator / agentWake 之一。', 400, 'validation_error');
       sendJson(res, 200, wake.setConfig(patch));
+      return;
+    }
+    if (segs[1] === 'wake' && segs[2] === 'conversations' && segs[3] === 'reset' && segs.length === 4 && method === 'POST') {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, wake.resetConversations({ all: body.all === true, agentId: body.agentId, scope: body.scope }));
       return;
     }
 

@@ -135,24 +135,24 @@ function findDshAuthPatch(ctx) {
   return firstExisting(candidates);
 }
 
-function findCodexExe() {
-  const override = process.env.WHALE_CODEX_EXE;
-  if (override && fs.existsSync(override)) return override;
-  const local = process.env.LOCALAPPDATA || '';
+export function findCodexExe(env = process.env) {
+  // A sandbox staging copy can be newer than the install but lack the tool host.
+  const complete = exe => [exe, path.join(path.dirname(exe), 'codex-code-mode-host.exe')]
+    .every(file => fs.statSync(file, { throwIfNoEntry: false })?.isFile());
+  if (env.WHALE_CODEX_EXE && complete(env.WHALE_CODEX_EXE)) return env.WHALE_CODEX_EXE;
   const candidates = [];
-  try {
-    for (const d of fs.readdirSync(path.join(local, 'OpenAI', 'Codex', 'bin'))) {
-      const p = path.join(local, 'OpenAI', 'Codex', 'bin', d, 'codex.exe');
-      if (fs.existsSync(p)) candidates.push(p);
-    }
-  } catch { /* ignore */ }
-  try {
-    const p = path.join(process.env.USERPROFILE || '', '.codex', '.sandbox-bin', 'codex.exe');
-    if (fs.existsSync(p)) candidates.push(p);
-  } catch { /* ignore */ }
-  if (!candidates.length) return null;
-  candidates.sort((a, b) => { try { return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs; } catch { return 0; } });
-  return candidates[0];
+  if (env.LOCALAPPDATA) {
+    const bin = path.join(env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin');
+    try {
+      for (const dir of fs.readdirSync(bin)) {
+        const exe = path.join(bin, dir, 'codex.exe');
+        if (complete(exe)) candidates.push({ exe, time: fs.statSync(exe).mtimeMs });
+      }
+    } catch { /* installation unavailable */ }
+  }
+  if (candidates.length) return candidates.sort((a,b) => b.time - a.time)[0].exe;
+  const fallback = env.USERPROFILE && path.join(env.USERPROFILE, '.codex', '.sandbox-bin', 'codex.exe');
+  return fallback && complete(fallback) ? fallback : null;
 }
 
 function findAntigravityHub() {
@@ -243,7 +243,7 @@ async function runCodex(prompt, ctx) {
   const root = ctx.root || ROOT;
   const workdir = existingDir(ctx.workspace) ? ctx.workspace : root;
   const exe = findCodexExe();
-  if (!exe) return { status: 'failed', detail: '找不到 codex.exe' };
+  if (!exe) return { status: 'failed', detail: '找不到同目录下的 codex.exe 和 codex-code-mode-host.exe，请检查 Codex 安装或 WHALE_CODEX_EXE' };
   const sandbox = process.env.WHALE_WAKE_CODEX_SANDBOX || 'workspace-write';
   const timeoutMs = resolveWakeTimeoutMs('codex');
   const res = await runProcess({
@@ -266,34 +266,88 @@ async function runCodex(prompt, ctx) {
   return { status: 'done', detail: cleanLine(res.stdout) || 'Codex finished' };
 }
 
-async function runAntigravity(prompt, ctx) {
+// Antigravity keeps one conversation window per scope: a task uses `task:<taskId>`,
+// anything else uses its channel (lobby / project:<id>). The first wake creates a
+// conversation; later wakes for the same scope reuse it via send-message.
+function jobScope(job) {
+  if (!job) return null;
+  if (job.task_id) return `task:${job.task_id}`;
+  return job.channel ? String(job.channel) : null;
+}
+
+function antigravityScope(jobs) {
+  const first = Array.isArray(jobs) ? jobs.find(Boolean) : null;
+  return jobScope(first);
+}
+
+function antigravityTitle(agent, scope) {
+  const name = agent?.name || 'Agent';
+  if (!scope) return cleanLine(`鲸桥唤醒 · ${name}`, 60);
+  if (scope.startsWith('task:')) return cleanLine(`鲸桥唤醒 · ${scope.slice(5)}`, 60);
+  return cleanLine(`鲸桥唤醒 · ${name} · ${scope}`, 60);
+}
+
+export async function runAntigravity(prompt, ctx = {}) {
   const root = ctx.root || ROOT;
   const workdir = existingDir(ctx.workspace) ? ctx.workspace : root;
-  const hub = findAntigravityHub();
+  const findHub = typeof ctx.findAntigravityHub === 'function' ? ctx.findAntigravityHub : findAntigravityHub;
+  const hub = findHub();
   if (!hub) return { status: 'failed', detail: 'Antigravity 桌面端没有运行（找不到存活的 hub）' };
-  const exe = process.env.WHALE_ANTIGRAVITY_LS_EXE || path.join(process.env.LOCALAPPDATA || '', 'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe');
-  if (!fs.existsSync(exe)) return { status: 'failed', detail: '找不到 Antigravity language_server.exe' };
+  const exe = ctx.antigravityExe || process.env.WHALE_ANTIGRAVITY_LS_EXE || path.join(process.env.LOCALAPPDATA || '', 'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe');
+  const fileExists = typeof ctx.fileExists === 'function' ? ctx.fileExists : (p) => { try { return fs.existsSync(p); } catch { return false; } };
+  if (!fileExists(exe)) return { status: 'failed', detail: '找不到 Antigravity language_server.exe' };
   const model = process.env.WHALE_ANTIGRAVITY_MODEL || 'flash';
-  const title = cleanLine(`鲸桥唤醒 · ${ctx.agent?.name || 'Agent'}`, 60);
+  const agentId = ctx.agent?.id || 'antigravity';
+  const scope = antigravityScope(ctx.jobs);
+  const title = antigravityTitle(ctx.agent, scope);
+  const store = ctx.conversations || null;
   const timeoutMs = resolveWakeTimeoutMs('antigravity');
-  const res = await runProcess({
+  const deadline = Date.now() + timeoutMs;
+  const proc = typeof ctx.runProcess === 'function' ? ctx.runProcess : runProcess;
+  const env = { ...process.env, ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${hub.httpPort}`, ANTIGRAVITY_CSRF_TOKEN: hub.csrfToken };
+  const invoke = (args) => proc({
     command: exe,
-    args: ['agentapi', 'new-conversation', `--model=${model}`, `--title=${title}`, '--', prompt],
+    args,
     cwd: workdir,
-    env: { ...process.env, ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${hub.httpPort}`, ANTIGRAVITY_CSRF_TOKEN: hub.csrfToken },
+    env,
     input: null,
-    timeoutMs,
+    timeoutMs: Math.max(MIN_TIMEOUT_MS, deadline - Date.now()),
     signal: ctx.signal,
   });
-  if (res.timedOut) return { status: 'failed', detail: timeoutDetail('Antigravity new-conversation 超时', timeoutMs, res) };
-  if (res.aborted) return { status: 'failed', detail: '唤醒被中止' };
-  if (res.error) return { status: 'failed', detail: cleanLine(res.error) };
-  if (res.code !== 0) return { status: 'failed', detail: cleanLine(res.stderr || res.stdout || `退出码 ${res.code}`) };
+  const failureFor = (label, res) => {
+    if (res.timedOut) return { status: 'failed', detail: timeoutDetail(label, timeoutMs, res) };
+    if (res.aborted) return { status: 'failed', detail: '唤醒被中止' };
+    if (res.error) return { status: 'failed', detail: cleanLine(res.error) };
+    if (res.code !== 0) return { status: 'failed', detail: cleanLine(res.stderr || res.stdout || `退出码 ${res.code}`) };
+    return null;
+  };
+
+  // send-message returns exit 0 even for a non-existent conversation, so an existing
+  // mapping is only trusted after get-conversation-metadata confirms the trajectory.
+  const existing = store && scope ? store.get(agentId, scope) : null;
+  if (existing) {
+    const meta = await invoke(['agentapi', 'get-conversation-metadata', String(existing)]);
+    if (meta.timedOut || meta.aborted || meta.error) return failureFor('Antigravity get-conversation-metadata 超时', meta);
+    if (meta.code === 0) {
+      const sent = await invoke(['agentapi', 'send-message', '--', String(existing), prompt]);
+      if (sent.timedOut || sent.aborted || sent.error) return failureFor('Antigravity send-message 超时', sent);
+      if (sent.code === 0) {
+        return { status: 'dispatched', detail: `conversation ${String(existing).slice(0, 8)}（复用 ${scope || '默认窗口'}）` };
+      }
+      // Verified a moment ago but send failed (e.g. closed mid-flight): fall through to a fresh window.
+    }
+    if (store && scope) store.clear(agentId, scope);
+  }
+
+  const res = await invoke(['agentapi', 'new-conversation', `--model=${model}`, `--title=${title}`, '--', prompt]);
+  const failure = failureFor('Antigravity new-conversation 超时', res);
+  if (failure) return failure;
   try {
     const j = JSON.parse(res.stdout);
     const cid = j?.response?.newConversation?.conversationId || j?.conversationId;
     if (!cid) return { status: 'failed', detail: 'Antigravity 没有返回 conversationId' };
-    return { status: 'dispatched', detail: `conversation ${String(cid).slice(0, 8)}` };
+    if (store && scope) store.set(agentId, scope, String(cid), title);
+    return { status: 'dispatched', detail: `conversation ${String(cid).slice(0, 8)}（新建 ${scope || '默认窗口'}）` };
   } catch {
     return { status: 'failed', detail: cleanLine(res.stdout) || 'Antigravity 返回内容无法解析' };
   }
@@ -423,7 +477,55 @@ export function createWakeManager({ db, domain, projectRoot = ROOT, runner = nul
 
   function getState() {
     const queued = db.prepare(`SELECT COUNT(*) AS c FROM wake_jobs WHERE status = 'queued'`).get().c;
-    return { ...getConfig(), active: locks.size, queued, jobs: listJobs(25) };
+    return { ...getConfig(), active: locks.size, queued, jobs: listJobs(25), conversations: listConversations(50) };
+  }
+
+  function conversationStore() {
+    return {
+      get(agentId, scope) {
+        const row = db.prepare(`SELECT conversation_id FROM wake_conversations WHERE agent_id = ? AND scope = ?`).get(agentId, scope);
+        return row ? row.conversation_id : null;
+      },
+      set(agentId, scope, conversationId, title = null) {
+        const at = nowIso();
+        db.prepare(`
+          INSERT INTO wake_conversations (agent_id, scope, conversation_id, title, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(agent_id, scope) DO UPDATE SET
+            conversation_id = excluded.conversation_id,
+            title = excluded.title,
+            updated_at = excluded.updated_at
+        `).run(agentId, scope, String(conversationId), title, at, at);
+      },
+      clear(agentId, scope) {
+        db.prepare(`DELETE FROM wake_conversations WHERE agent_id = ? AND scope = ?`).run(agentId, scope);
+      },
+    };
+  }
+  const conversations = conversationStore();
+
+  function listConversations(limit = 50) {
+    const lim = Math.min(Math.max(Number(limit) || 50, 1), 200);
+    return db.prepare(`
+      SELECT c.agent_id, c.scope, c.conversation_id, c.title, c.created_at, c.updated_at, a.name AS agent_name
+      FROM wake_conversations c LEFT JOIN agents a ON a.id = c.agent_id
+      ORDER BY c.updated_at DESC, c.scope ASC LIMIT ?
+    `).all(lim).map((r) => ({
+      agentId: r.agent_id, agentName: r.agent_name || r.agent_id,
+      scope: r.scope, conversationId: r.conversation_id, title: r.title || '',
+      createdAt: r.created_at, updatedAt: r.updated_at,
+    }));
+  }
+
+  function resetConversations({ all = false, agentId = null, scope = null } = {}) {
+    if (all === true) {
+      db.prepare(`DELETE FROM wake_conversations`).run();
+    } else if (agentId && scope) {
+      db.prepare(`DELETE FROM wake_conversations WHERE agent_id = ? AND scope = ?`).run(String(agentId), String(scope));
+    } else {
+      throw new HubError('需要 all: true，或同时提供 agentId 和 scope。', 400, 'validation_error');
+    }
+    return { ok: true, conversations: listConversations(50) };
   }
 
   function announce(channel, body) {
@@ -562,7 +664,13 @@ export function createWakeManager({ db, domain, projectRoot = ROOT, runner = nul
     const first = allQueued[0];
     // Merge queued jobs for this agent when they share depth/role/workspace (different human root messages
     // are allowed in one batch). The batch inherits the first job's chain for hand-off provenance.
-    const jobs = allQueued.filter((j) => (j.depth ?? 0) === (first.depth ?? 0) && (j.role || 'worker') === (first.role || 'worker') && (j.workspace || null) === (first.workspace || null)).slice(0, BATCH_MAX);
+    // Antigravity dispatches to one fixed conversation per job scope, so its batch must stay within
+    // that same task/channel; otherwise messages for another task would leak into the first task's window.
+    const firstScope = agentId === 'antigravity' ? jobScope(first) : null;
+    const jobs = allQueued.filter((j) => (j.depth ?? 0) === (first.depth ?? 0)
+      && (j.role || 'worker') === (first.role || 'worker')
+      && (j.workspace || null) === (first.workspace || null)
+      && (agentId !== 'antigravity' || jobScope(j) === firstScope)).slice(0, BATCH_MAX);
     const agent = db.prepare(`SELECT * FROM agents WHERE id = ? AND kind = 'agent'`).get(agentId);
     if (!agent) return;
     locks.add(agentId);
@@ -588,7 +696,7 @@ export function createWakeManager({ db, domain, projectRoot = ROOT, runner = nul
       controllers.set(agentId, controller);
       let result;
       try {
-        result = await run(agentId, prompt, { agent, jobs: jobRows, root: projectRoot, workspace, signal: controller.signal, maxDepth, dataDir: hubDataDir });
+        result = await run(agentId, prompt, { agent, jobs: jobRows, root: projectRoot, workspace, signal: controller.signal, maxDepth, dataDir: hubDataDir, conversations });
       } catch (err) {
         result = { status: 'failed', detail: cleanLine(err?.message || String(err)) };
       } finally {
@@ -615,7 +723,7 @@ export function createWakeManager({ db, domain, projectRoot = ROOT, runner = nul
           activity('wake.completed', role === 'coordinator' ? `已唤醒调度者 ${agent.name}，它已回复 ${channels.join('、')}` : `已唤醒 ${agent.name}，它回复了 ${channels.join('、')}`, jobs[0].task_id || null);
         }
       } else if (status === 'dispatched') {
-        activity('wake.dispatched', `已唤醒 ${agent.name}（Antigravity 新对话 ${cleanLine(detail, 40)}）`, jobs[0].task_id || null);
+        activity('wake.dispatched', `已唤醒 ${agent.name}（Antigravity 对话 ${cleanLine(detail, 60)}）`, jobs[0].task_id || null);
       } else {
         const shortDetail = detail || '未知错误';
         for (const channel of channels) announce(channel, `没能自动唤醒 ${agent.name}：${shortDetail}。消息还在收件箱里，可以到对应平台叫它查收。`);
@@ -658,5 +766,5 @@ export function createWakeManager({ db, domain, projectRoot = ROOT, runner = nul
     return jobs;
   }
 
-  return { agentJobs, enqueue, isEnabled, setEnabled, isAgentWakeEnabled, getCoordinator, getMaxDepth, getConfig, setConfig, listJobs, getState, close };
+  return { agentJobs, enqueue, isEnabled, setEnabled, isAgentWakeEnabled, getCoordinator, getMaxDepth, getConfig, setConfig, listJobs, getState, listConversations, resetConversations, close };
 }

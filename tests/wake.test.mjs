@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHub } from '../src/app.mjs';
-import { buildHeadlessMcpPatch, resolveWakeTimeoutMs, timeoutDetail } from '../src/wake.mjs';
+import { buildHeadlessMcpPatch, resolveWakeTimeoutMs, timeoutDetail, runAntigravity } from '../src/wake.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function waitFor(fn, { timeout = 5000, msg = 'condition' } = {}) {
@@ -59,6 +59,118 @@ test('wake timeout defaults to 10 minutes and can be overridden by env per agent
   assert.equal(resolveWakeTimeoutMs('antigravity', { WHALE_WAKE_TIMEOUT_MS: '900000', WHALE_WAKE_ANTIGRAVITY_TIMEOUT_MS: '60000' }), 60000);
   assert.equal(resolveWakeTimeoutMs('dsh', { WHALE_WAKE_TIMEOUT_MS: 'nope' }), 600000);
   assert.equal(resolveWakeTimeoutMs('dsh', { WHALE_WAKE_TIMEOUT_MS: '500' }), 600000);
+});
+
+const agOk = (payload) => ({ code: 0, signal: null, timedOut: false, aborted: false, error: null, stdout: JSON.stringify(payload), stderr: '' });
+
+function fakeAntigravityKit() {
+  const calls = [];
+  const map = new Map();
+  let handler = () => { throw new Error('unexpected Antigravity call'); };
+  const store = {
+    get(agentId, scope) { const v = map.get(`${agentId}|${scope}`); return v ? v.cid : null; },
+    set(agentId, scope, cid, title) { map.set(`${agentId}|${scope}`, { cid: String(cid), title }); },
+    clear(agentId, scope) { map.delete(`${agentId}|${scope}`); },
+  };
+  const ctx = {
+    agent: { id: 'antigravity', name: 'Antigravity' },
+    jobs: [{ task_id: 'WB-6', channel: 'task:WB-6' }],
+    root: process.cwd(),
+    workspace: process.cwd(),
+    conversations: store,
+    antigravityExe: 'fake-language-server.exe',
+    fileExists: () => true,
+    findAntigravityHub: () => ({ httpPort: 4321, csrfToken: 'csrf-test' }),
+  };
+  const runProcess = async (opts) => { calls.push(opts); return handler(opts, calls.length - 1); };
+  return { calls, map, store, ctx, runProcess, handle(fn) { handler = fn; } };
+}
+
+test('Antigravity reuses one conversation per task and opens a new one only for a new task scope', async () => {
+  const kit = fakeAntigravityKit();
+  const cid6 = '11111111-1111-4111-8111-111111111111';
+  const cid7 = '22222222-2222-4222-8222-222222222222';
+  const responses = [
+    agOk({ response: { newConversation: { conversationId: cid6 } } }),
+    agOk({ response: { conversationMetadata: {} } }),
+    agOk({ response: { sendMessage: { recipientId: cid6, content: 'second prompt' } } }),
+    agOk({ response: { newConversation: { conversationId: cid7 } } }),
+  ];
+  kit.handle((opts, i) => responses[i]);
+  const r1 = await runAntigravity('first prompt', { ...kit.ctx, runProcess: kit.runProcess });
+  assert.equal(r1.status, 'dispatched');
+  assert.match(r1.detail, /11111111/);
+  assert.deepEqual(kit.calls[0].args, ['agentapi', 'new-conversation', '--model=flash', '--title=鲸桥唤醒 · WB-6', '--', 'first prompt']);
+  assert.equal(kit.calls[0].env.ANTIGRAVITY_LS_ADDRESS, '127.0.0.1:4321');
+  assert.equal(kit.calls[0].env.ANTIGRAVITY_CSRF_TOKEN, 'csrf-test');
+  assert.equal(kit.map.get('antigravity|task:WB-6').cid, cid6);
+  assert.ok(kit.map.get('antigravity|task:WB-6').title.includes('WB-6'));
+
+  const r2 = await runAntigravity('second prompt', { ...kit.ctx, runProcess: kit.runProcess });
+  assert.equal(r2.status, 'dispatched');
+  assert.match(r2.detail, /复用/);
+  assert.deepEqual(kit.calls[1].args, ['agentapi', 'get-conversation-metadata', cid6]);
+  assert.deepEqual(kit.calls[2].args, ['agentapi', 'send-message', '--', cid6, 'second prompt']);
+  assert.ok(kit.calls.every((c) => !c.args.includes('--as-user')), 'external wake never passes --as-user');
+
+  const r3 = await runAntigravity('task seven prompt', {
+    ...kit.ctx, jobs: [{ task_id: 'WB-7', channel: 'task:WB-7' }], runProcess: kit.runProcess,
+  });
+  assert.equal(r3.status, 'dispatched');
+  assert.equal(kit.map.get('antigravity|task:WB-7').cid, cid7);
+  assert.equal(kit.calls.length, 4);
+  assert.equal(kit.calls[3].args[1], 'new-conversation');
+  assert.ok(kit.calls[3].args.includes('--title=鲸桥唤醒 · WB-7'));
+});
+
+test('Antigravity verifies a stored conversation before send-message and recreates it when missing', async () => {
+  const kit = fakeAntigravityKit();
+  kit.store.set('antigravity', 'task:WB-6', 'dead-cid', 'old');
+  const fresh = '33333333-3333-4333-8333-333333333333';
+  const responses = [
+    { code: 1, signal: null, timedOut: false, aborted: false, error: null, stdout: '', stderr: 'rpc error: code = NotFound desc = not_found: trajectory not found: dead-cid: not found' },
+    agOk({ response: { newConversation: { conversationId: fresh } } }),
+  ];
+  kit.handle((opts, i) => responses[i]);
+  const r = await runAntigravity('hello', { ...kit.ctx, runProcess: kit.runProcess });
+  assert.equal(r.status, 'dispatched');
+  assert.match(r.detail, /33333333/);
+  assert.deepEqual(kit.calls[0].args, ['agentapi', 'get-conversation-metadata', 'dead-cid']);
+  assert.equal(kit.calls[1].args[1], 'new-conversation');
+  assert.equal(kit.map.get('antigravity|task:WB-6').cid, fresh);
+});
+
+test('Antigravity falls back to a fresh conversation when send-message fails after metadata passes', async () => {
+  const kit = fakeAntigravityKit();
+  const old = '44444444-4444-4444-8444-444444444444';
+  const fresh = '55555555-5555-4555-8555-555555555555';
+  kit.store.set('antigravity', 'lobby', old, 'old');
+  const responses = [
+    agOk({ response: { conversationMetadata: {} } }),
+    { code: 1, signal: null, timedOut: false, aborted: false, error: null, stdout: '', stderr: 'send failed' },
+    agOk({ response: { newConversation: { conversationId: fresh } } }),
+  ];
+  kit.handle((opts, i) => responses[i]);
+  const r = await runAntigravity('channel prompt', {
+    ...kit.ctx, jobs: [{ task_id: null, channel: 'lobby' }], runProcess: kit.runProcess,
+  });
+  assert.equal(r.status, 'dispatched');
+  assert.deepEqual(kit.calls[0].args, ['agentapi', 'get-conversation-metadata', old]);
+  assert.equal(kit.calls[1].args[1], 'send-message');
+  assert.equal(kit.calls[2].args[1], 'new-conversation');
+  assert.ok(kit.calls[2].args.includes('--title=鲸桥唤醒 · Antigravity · lobby'));
+  assert.equal(kit.map.get('antigravity|lobby').cid, fresh);
+});
+
+test('Antigravity reports a metadata timeout instead of silently opening a new window', async () => {
+  const kit = fakeAntigravityKit();
+  kit.store.set('antigravity', 'task:WB-6', 'dead-cid', 'old');
+  kit.handle(() => ({ code: null, signal: null, timedOut: true, aborted: false, error: 'timed out', stdout: 'partial', stderr: 'err' }));
+  const r = await runAntigravity('hello', { ...kit.ctx, runProcess: kit.runProcess });
+  assert.equal(r.status, 'failed');
+  assert.match(r.detail, /get-conversation-metadata/);
+  assert.equal(kit.calls.length, 1);
+  assert.equal(kit.map.get('antigravity|task:WB-6').cid, 'dead-cid');
 });
 
 test('WhaleBridge @wake v2: triage, hand-off, work mode and safety caps', async (t) => {
@@ -217,6 +329,40 @@ test('WhaleBridge @wake v2: triage, hand-off, work mode and safety caps', async 
       assert.match(fresh[1].prompt, /第二条/);
       assert.match(fresh[1].prompt, /第三条/);
       assert.ok(hub.db.prepare(`SELECT 1 FROM messages WHERE author_id = 'antigravity' AND body LIKE '批量回复：2 条'`).get());
+    });
+
+    await t.test('Antigravity batches only within one task/channel and dispatches other tasks separately', async () => {
+      let release; let startedResolve;
+      const gate = new Promise((r) => { release = r; });
+      const started = new Promise((r) => { startedResolve = r; });
+      let first = true;
+      handler = async (agentId, prompt, ctx) => {
+        if (first) { first = false; startedResolve(); }
+        await gate;
+        await reply(agentId, ctx.jobs[0].channel, `会话批次回复：${ctx.jobs.length} 条`);
+        return { status: 'done', detail: 'scope batch complete' };
+      };
+      const beforeCalls = calls.length;
+      const m1 = await mention(human, 'task:WB-1', '@Antigravity 正在跑的任务消息');
+      await started;
+      await waitFor(() => jobs('antigravity').some((j) => j.trigger_message_id === m1.id && j.status === 'running'), { msg: 'antigravity running' });
+      const m2 = await mention(human, 'task:WB-1', '@Antigravity 同任务第二条');
+      const m3 = await mention(human, 'task:WB-2', '@Antigravity 另一个任务的消息');
+      const m4 = await mention(human, 'task:WB-1', '@Antigravity 同任务第三条');
+      await sleep(100);
+      for (const m of [m2, m3, m4]) assert.equal(jobByTrigger(m.id, 'antigravity').status, 'queued');
+      release();
+      await waitFor(() => [m1, m2, m3, m4].every((m) => jobByTrigger(m.id, 'antigravity')?.status === 'done'), { msg: 'scoped antigravity batches done' });
+      const fresh = calls.slice(beforeCalls).filter((c) => c.agentId === 'antigravity');
+      assert.equal(fresh.length, 3, 'running wake + one same-task batch + one separate other-task wake');
+      assert.deepEqual(fresh[0].ids, [jobByTrigger(m1.id, 'antigravity').id]);
+      assert.deepEqual(fresh[1].ids, [jobByTrigger(m2.id, 'antigravity').id, jobByTrigger(m4.id, 'antigravity').id]);
+      assert.deepEqual(fresh[2].ids, [jobByTrigger(m3.id, 'antigravity').id]);
+      assert.match(fresh[1].prompt, /同任务第二条/);
+      assert.match(fresh[1].prompt, /同任务第三条/);
+      assert.doesNotMatch(fresh[1].prompt, /另一个任务的消息/);
+      assert.match(fresh[2].prompt, /另一个任务的消息/);
+      assert.doesNotMatch(fresh[2].prompt, /同任务第二条/);
     });
 
     await t.test('queue overflow is visibly explained and does not spawn beyond the pending cap', async () => {
@@ -420,8 +566,56 @@ test('WhaleBridge @wake v2: triage, hand-off, work mode and safety caps', async 
       assert.ok(state.data.jobs.some((j) => j.detail === 'max_depth'));
       assert.ok('active' in state.data && 'queued' in state.data);
     });
+
+    await t.test('Antigravity conversation mappings store per scope and only humans can reset them', async () => {
+      const cid = '99999999-9999-4999-8999-999999999999';
+      let stored = null;
+      handler = async (agentId, prompt, ctx) => {
+        if (agentId === 'antigravity' && ctx.conversations) {
+          ctx.conversations.set('antigravity', 'task:WB-9', cid, '鲸桥唤醒 · WB-9');
+          stored = ctx.conversations.get('antigravity', 'task:WB-9');
+        }
+        await reply(agentId, ctx.jobs[0].channel, '会话映射测试回复');
+        return { status: 'done', detail: 'ok' };
+      };
+      const msg = await mention(human, 'lobby', '@Antigravity 会话映射测试');
+      await waitFor(() => jobByTrigger(msg.id, 'antigravity')?.status === 'done', { msg: 'antigravity mapping wake done' });
+      assert.equal(stored, cid);
+      const state = await call('GET', '/api/wake', human);
+      assert.equal(state.status, 200);
+      assert.ok(state.data.conversations.some((c) => c.agentId === 'antigravity' && c.scope === 'task:WB-9' && c.conversationId === cid));
+      const boot = await call('GET', '/api/bootstrap', human);
+      assert.ok(boot.data.wakeConversations.some((c) => c.scope === 'task:WB-9'));
+      assert.equal((await call('POST', '/api/wake/conversations/reset', tokens.codex, { all: true })).status, 403);
+      assert.equal((await call('POST', '/api/wake/conversations/reset', human, {})).status, 400);
+      const reset = await call('POST', '/api/wake/conversations/reset', human, { agentId: 'antigravity', scope: 'task:WB-9' });
+      assert.equal(reset.status, 200);
+      assert.ok(!reset.data.conversations.some((c) => c.scope === 'task:WB-9'));
+      assert.equal(hub.db.prepare(`SELECT COUNT(*) AS c FROM wake_conversations WHERE scope = 'task:WB-9'`).get().c, 0);
+    });
   } finally {
     await hub.close();
     try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch { /* ignore */ }
   }
+});
+
+test('Codex wake requires the tool host alongside the CLI', async t => {
+  const { findCodexExe } = await import('../src/wake.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-cli-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { LOCALAPPDATA: root, USERPROFILE: root };
+  const bin = path.join(root,'OpenAI','Codex','bin','stable');
+  const cache = path.join(root,'.codex','.sandbox-bin');
+  for (const dir of [bin, cache]) {
+    fs.mkdirSync(dir, {recursive:true});
+    fs.writeFileSync(path.join(dir,'codex.exe'),'');
+  }
+  fs.utimesSync(path.join(bin,'codex.exe'),1,1);
+  assert.equal(findCodexExe(env),null);
+  fs.writeFileSync(path.join(bin,'codex-code-mode-host.exe'),'');
+  assert.equal(findCodexExe(env),path.join(bin,'codex.exe'));
+  fs.writeFileSync(path.join(cache,'codex-code-mode-host.exe'),'');
+  assert.equal(findCodexExe(env),path.join(bin,'codex.exe'));
+  env.WHALE_CODEX_EXE = path.join(cache,'codex.exe');
+  assert.equal(findCodexExe(env),env.WHALE_CODEX_EXE);
 });

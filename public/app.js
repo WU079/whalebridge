@@ -637,6 +637,7 @@ async function loadBootstrap() {
   state.counts = data.counts || state.counts;
   state.stats = data.stats || state.stats;
   state.wake = data.wake || state.wake;
+  state.wakeConversations = data.wakeConversations || state.wakeConversations || [];
 }
 
 function connectSSE() {
@@ -1176,7 +1177,12 @@ function wakeSettingsHTML(agents) {
   const coordButtons = coordChoices.map((c) => `<button type="button" class="seg-btn ${coord === c.value ? 'active' : ''}" data-action="set-wake-config" data-key="coordinator" data-value="${escapeHtml(c.value)}" aria-pressed="${coord === c.value}">${escapeHtml(c.label)}</button>`).join('');
   const awVal = agentWakeOn ? '1' : '0';
   const agentButtons = [['1', t('wake.allow')], ['0', t('wake.deny')]].map(([v, l]) => `<button type="button" class="seg-btn ${awVal === v ? 'active' : ''}" data-action="set-wake-config" data-key="agentWake" data-value="${v}" aria-pressed="${awVal === v}">${escapeHtml(l)}</button>`).join('');
-  return `<div class="wake-panel"><div class="wake-row"><div class="rule-text"><b>${escapeHtml(t('wake.title'))}</b> · ${escapeHtml(t(wakeOn ? 'wake.descOn' : 'wake.descOff'))}</div><button type="button" class="btn ${wakeOn ? 'btn-soft' : 'btn-primary'} btn-sm" data-action="toggle-wake">${escapeHtml(t(wakeOn ? 'wake.turnOff' : 'wake.turnOn'))}</button></div><div class="wake-options"><div class="wake-option"><div class="wake-option-copy"><div class="wake-option-label">${escapeHtml(t('wake.coordinatorLabel'))}</div><div class="wake-option-desc">${escapeHtml(t('wake.coordinatorDesc'))}</div></div><div class="segmented" role="group" aria-label="${escapeHtml(t('wake.coordinatorLabel'))}">${coordButtons}</div></div><div class="wake-option"><div class="wake-option-copy"><div class="wake-option-label">${escapeHtml(t('wake.agentWakeLabel'))}</div><div class="wake-option-desc">${escapeHtml(t('wake.agentWakeDesc', { n: maxDepth }))}</div></div><div class="segmented" role="group" aria-label="${escapeHtml(t('wake.agentWakeLabel'))}">${agentButtons}</div></div></div></div>`;
+  const convs = Array.isArray(state.wakeConversations) ? state.wakeConversations : [];
+  const convRows = convs.map((c) => `<div class="wake-conv-row"><span class="wake-conv-scope mono">${escapeHtml(c.scope)}</span><span class="wake-conv-id mono">${escapeHtml(String(c.conversationId || '').slice(0, 8))}</span><button type="button" class="agent-link-btn" data-action="reset-wake-conv" data-agent-id="${escapeHtml(c.agentId)}" data-scope="${escapeHtml(c.scope)}">${escapeHtml(t('wake.reopenWindow'))}</button></div>`).join('');
+  const convSection = convs.length
+    ? `<div class="wake-option wake-convs"><div class="wake-option-copy"><div class="wake-option-label">${escapeHtml(t('wake.conversationsLabel'))}</div><div class="wake-option-desc">${escapeHtml(t('wake.conversationsDesc'))}</div></div><div class="wake-conv-list">${convRows}</div></div>`
+    : '';
+  return `<div class="wake-panel"><div class="wake-row"><div class="rule-text"><b>${escapeHtml(t('wake.title'))}</b> · ${escapeHtml(t(wakeOn ? 'wake.descOn' : 'wake.descOff'))}</div><button type="button" class="btn ${wakeOn ? 'btn-soft' : 'btn-primary'} btn-sm" data-action="toggle-wake">${escapeHtml(t(wakeOn ? 'wake.turnOff' : 'wake.turnOn'))}</button></div><div class="wake-options"><div class="wake-option"><div class="wake-option-copy"><div class="wake-option-label">${escapeHtml(t('wake.coordinatorLabel'))}</div><div class="wake-option-desc">${escapeHtml(t('wake.coordinatorDesc'))}</div></div><div class="segmented" role="group" aria-label="${escapeHtml(t('wake.coordinatorLabel'))}">${coordButtons}</div></div><div class="wake-option"><div class="wake-option-copy"><div class="wake-option-label">${escapeHtml(t('wake.agentWakeLabel'))}</div><div class="wake-option-desc">${escapeHtml(t('wake.agentWakeDesc', { n: maxDepth }))}</div></div><div class="segmented" role="group" aria-label="${escapeHtml(t('wake.agentWakeLabel'))}">${agentButtons}</div></div>${convSection}</div></div>`;
 }
 
 function agentsHTML() {
@@ -1669,6 +1675,15 @@ async function handleDocumentClick(e) {
         if (panel) panel.innerHTML = wakeSettingsHTML(agentList());
         await renderView({ silent: true, keepScroll: true });
         toast(t('wake.settingsSaved'), 'success');
+        break;
+      }
+      case 'reset-wake-conv': {
+        const res = await api('/api/wake/conversations/reset', { method: 'POST', body: { agentId: el.dataset.agentId, scope: el.dataset.scope } });
+        state.wakeConversations = res.conversations || [];
+        const panel = document.getElementById('prefs-wake');
+        if (panel) panel.innerHTML = wakeSettingsHTML(agentList());
+        await renderView({ silent: true, keepScroll: true });
+        toast(t('wake.windowReset'), 'success');
         break;
       }
       case 'board-project': setBoardProject(el.dataset.project); break;

@@ -759,6 +759,11 @@ a { color: var(--accent); }
 .wake-option-copy { flex: 1; min-width: 190px; }
 .wake-option-label { font-size: 11.5px; font-weight: 650; color: var(--text); margin-bottom: 3px; }
 .wake-option-desc { font-size: 10.5px; line-height: 1.6; color: var(--text-3); }
+.wake-convs { align-items: flex-start; }
+.wake-conv-list { display: flex; flex-direction: column; gap: 6px; min-width: 220px; }
+.wake-conv-row { display: flex; align-items: center; gap: 10px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.wake-conv-scope { flex: 1; font-size: 11px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wake-conv-id { font-size: 10px; color: var(--text-3); }
 .segmented { display: inline-flex; align-items: center; gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 10px; background: var(--input-bg); flex-shrink: 0; max-width: 100%; flex-wrap: wrap; }
 .seg-btn { border: none; background: transparent; color: var(--text-3); font: 600 11px var(--font-sans); height: 26px; padding: 0 9px; border-radius: 7px; cursor: pointer; transition: all 0.15s ease; white-space: nowrap; }
 .seg-btn:hover { color: var(--text); background: var(--surface-hover); }

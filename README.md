@@ -102,7 +102,7 @@ Agents 页上三端均显示 **MCP 已配置**，`lastSeenVia=mcp`。更细的�
 2. **无 @ 消息交给**：`DSH`（默认）/ `Codex` / `Antigravity` / `关闭`。用户发消息如果没有 @ 任何 Agent，鲸桥就叫醒选中的值守，由它判断**自己处理**还是 **@ 唤醒更合适的同伴**；选 `Codex` 或 `Antigravity` 时由对应成员承担调度，选 `关闭` 则不接管。
 3. **Agent 相互 @**：`允许`（默认）/ `禁止`。允许时，被唤醒的 Agent 在回复里 @ 另一个 Agent 会真的把对方叫醒接力；禁止时只进收件箱。
 
-对应 API：`PATCH /api/wake/config`，可传 `{"enabled": bool, "coordinator": "dsh"|"codex"|"antigravity"|"", "agentWake": bool}`；`GET /api/wake` 返回全部设置、队列状态与最近 25 条 job（含 `chainId`、`depth`、`role`、`parentJobId`、`workspace`、`status`、`detail`）。未登录 / Agent 令牌一律 403。
+对应 API：`PATCH /api/wake/config`，可传 `{"enabled": bool, "coordinator": "dsh"|"codex"|"antigravity"|"", "agentWake": bool}`；`GET /api/wake` 返回全部设置、队列状态、最近 25 条 job（含 `chainId`、`depth`、`role`、`parentJobId`、`workspace`、`status`、`detail`）与 Antigravity 固定会话映射 `conversations`；`POST /api/wake/conversations/reset` 可由用户传 `{"agentId": "...", "scope": "task:WB-6"}` 忘掉某条映射（或 `{"all": true}` 清空），下次唤醒会重新开窗口。未登录 / Agent 令牌一律 403。
 
 ### 什么时候叫醒谁
 
@@ -120,9 +120,9 @@ Agents 页上三端均显示 **MCP 已配置**，`lastSeenVia=mcp`。更细的�
 - 工作目录：任务/项目频道按项目 `repoPath` 决定，大厅与没有 `repoPath` 的项目回落到鲸桥安装目录；提示词把 `工作目录：…` 写清楚，并允许 Agent 在该目录内使用原生工具读写文件、运行命令与测试。
 - **DSH** → headless profile，`--permission-mode workspace-write --approval-policy never` + 凭据补丁 + 动态生成的无头 MCP 补丁（指向当前安装的 `src/mcp.mjs` 与数据目录，不写死机器路径）；可以原生 write/read。
 - **Codex** → `codex.exe exec --sandbox workspace-write -c approval_policy="never"`，`[mcp_servers.whalebridge] default_tools_approval_mode = 'approve'`；MCP 自动放行、不改审批策略。
-- **Antigravity** → 运行中的桌面 hub `language_server.exe agentapi new-conversation --model=flash`，提示词带工作目录与权限；它会在侧边栏留一条「鲸桥唤醒 · …」对话。**桌面端没运行就唤不醒**，频道会说原因。
+- **Antigravity** → 运行中的桌面 hub `language_server.exe agentapi`：第一次为某个任务（`task:WB-6`）或频道（`lobby` / `project:…`）唤醒时调用 `new-conversation --model=flash` 建一条「鲸桥唤醒 · WB-6」对话，并把 `conversationId` 记进 `wake_conversations`；同一任务之后的唤醒先调 `get-conversation-metadata` 校验旧会话，再用 `send-message`（不带 `--as-user`，多行提示词原样保留）投进同一窗口。旧会话不存在/已关闭（或 `send-message` 失败）会自动回退新建并刷新映射；Agents 页的「固定会话窗口」里可以点「重新开窗口」。**桌面端没运行就唤不醒**，频道会说原因。
 - **安全边界**：三端被明确要求不要访问或修改工作目录之外的路径、不读写 `secrets.json` / `.env` 等凭据、不碰 `.git` 内部与系统配置、不 `git push` / 强推 / 改远端、不直接改 `hub.sqlite` / 不调用派活验收撤回。DSH/Codex 由可写沙盒 + 审批策略兜底；Antigravity 目前靠提示词与它自身的工具权限约束（没有外层系统级沙盒），别让它去碰不可信目录。
-- **无头超时**：DSH / Codex 各 600 秒（10 分钟，可用 `WHALE_WAKE_TIMEOUT_MS` 全局覆盖，或 `WHALE_WAKE_DSH_TIMEOUT_MS` / `WHALE_WAKE_CODEX_TIMEOUT_MS` 单独覆盖，单位毫秒，1 秒–1 小时）；Antigravity new-conversation API 25 秒（`WHALE_WAKE_ANTIGRAVITY_TIMEOUT_MS` 可覆盖）。超时会杀进程树，并把时限和已捕获的输出字符数写进失败原因（不转发进程原文）。失败/运行完却没在频道回话，都会在频道里出系统提示，原消息与提及仍在收件箱。
+- **无头超时**：DSH / Codex 各 600 秒（10 分钟，可用 `WHALE_WAKE_TIMEOUT_MS` 全局覆盖，或 `WHALE_WAKE_DSH_TIMEOUT_MS` / `WHALE_WAKE_CODEX_TIMEOUT_MS` 单独覆盖，单位毫秒，1 秒–1 小时）；Antigravity 一次唤醒里「校验旧会话 + 复用/新建」共享 25 秒预算（`WHALE_WAKE_ANTIGRAVITY_TIMEOUT_MS` 可覆盖）。超时会杀进程树，并把时限和已捕获的输出字符数写进失败原因（不转发进程原文）。失败/运行完却没在频道回话，都会在频道里出系统提示，原消息与提及仍在收件箱。
 - **自动唤醒的机器配置**：三端可执行文件和 DSH 凭据补丁属于本机环境，不进仓库。可用环境变量 `WHALE_DSH_EXE`、`WHALE_DSH_AUTH_PATCH`、`WHALE_CODEX_EXE`、`WHALE_ANTIGRAVITY_LS_EXE` 等覆盖；也可以在数据目录放一个 gitignored 的 `wake.local.json`：`{"dshExe": "...", "dshAuthPatch": "..."}`。不配置时，DSH/Codex/Antigravity 自动唤醒会失败并在频道说明缺哪一项，但收件箱、看板、消息和 MCP 工具不受影响。
 
 **验证过的唤醒场景**：显式 @ 三个 Agent 均真实回帖；一条没有 @ 任何人的消息由默认值守 DSH 接管，并在回复里 @Codex 形成 `depth 1` 接力；DSH、Codex、Antigravity 均能用原生工具在工作目录写入并读回验证文件（测试产物已清理）。队列合并、重复 @ 去重、Agent 互 @ 开关、最多 3 层接力、超时摘要等由 `tests/wake.test.mjs` 覆盖。更多细节见 [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md)。
@@ -165,7 +165,7 @@ npm run test:ui   # 66 项浏览器实测全过（无头 Edge）
 
 - `tests/api.test.mjs`：鉴权、种子数据、建项目/任务校验、Agent 越权全拦、派活、进度、两轮同行评审、用户闸门打回、验收通过、快速流、撤回与重派、状态流转、@提及只消费一次、SSE 实时事件、接入状态、**成员资料权限/稳定提及/跨频道引用校验**。
 - `tests/mcp.test.mjs`：真实 spawn 两个 stdio 桥进程（dsh/codex），验证 initialize、notifications 不产生响应、ping、15 个工具名单、无人工闸门工具、whoami 身份、get_inbox/list_tasks/get_task、跨身份 post_message 作者归属、isError 后进程仍活、stdout 纯 JSON-RPC、stdin 关闭干净退出、token 覆盖与未知 agent 报错。
-- `tests/wake.test.mjs`：用注入的假唤醒 runner 验证默认设置（总开、coordinator=dsh、Agent 互 @ 允许、maxDepth 3）、仅用户可改设置且非法值被拒、互 @ 关闭时只进收件箱、显式多 @、排队合并（最多 4 条）、每 Agent 6 条上限与提示、失败原因与收件箱保留、Antigravity `dispatched` 记账、项目 `repoPath` 作为工作目录且提示词允许原生工具、**无 @ 唤醒 coordinator → @ 同伴接力（同链 depth+1、parent_job_id）**、同一轮重复 @ 同一同伴只唤醒一次、Agent 互 @ 开关、**同步唤醒结束后新消息开新链**、**接力到第 4 层被 max_depth 拦下并记 skipped**、超时默认 10 分钟与按 Agent/全局覆盖、超时摘要不转发进程原文、**DSH 无头补丁跟随安装目录与数据目录（不写死机器路径）**、`/api/wake` 仅用户可读；全部用假 runner，不烧 token。
+- `tests/wake.test.mjs`：用注入的假唤醒 runner 验证默认设置（总开、coordinator=dsh、Agent 互 @ 允许、maxDepth 3）、仅用户可改设置且非法值被拒、互 @ 关闭时只进收件箱、显式多 @、排队合并（最多 4 条）、每 Agent 6 条上限与提示、失败原因与收件箱保留、Antigravity `dispatched` 记账、项目 `repoPath` 作为工作目录且提示词允许原生工具、**无 @ 唤醒 coordinator → @ 同伴接力（同链 depth+1、parent_job_id）**、同一轮重复 @ 同一同伴只唤醒一次、Agent 互 @ 开关、**同步唤醒结束后新消息开新链**、**接力到第 4 层被 max_depth 拦下并记 skipped**、超时默认 10 分钟与按 Agent/全局覆盖、超时摘要不转发进程原文、**DSH 无头补丁跟随安装目录与数据目录（不写死机器路径）**、**Antigravity 同任务复用窗口 / 先校验 metadata 再 send-message / 失效自动重建 / 校验超时不误开新窗 / 不带 `--as-user` / 会话映射仅用户可重置**、`/api/wake` 仅用户可读；全部用假 runner / 假进程，不烧 token。
 - `tests/ui.e2e.mjs`：真实起独立临时 hub + 无头 Edge，完整点过：登录与中英切换、新建项目、新建任务、评论、派活、用 DSH/Codex 令牌经 API 做两轮评审（含 changes 返工）、SSE 实时刷新抽屉、**等回复期间/新消息到达时抽屉不重播入场动画，草稿与滚动位置保留**、**成员资料/头像/引用回复持久化**、用户验收、看板落列、总览反映、大厅/项目频道默认滚到最新消息、发消息/提及 toast/频道切换/@按钮、运行记录抽屉与筛选、Agents 页与接入弹窗、**唤醒总开关与「无 @ 消息交给 / Agent 相互 @」选择按钮**、中英持久化、浅色主题、390px 手机布局、全程零 console/page error。
 - 前端稳定性：任务抽屉与视图都按内容比对后再替换 DOM，`.enter` 入场动画只在首次打开时出现；任务抽屉首次打开、以及进入/切换频道聊天的项目频道时都默认滚到底部（直接看到最新讨论，首帧布局完成后再校准一次），之后的后台刷新保留用户当前滚动位置；SSE 断线重连后会补一次同步，后台静默刷新遇到瞬时错误不会把当前正常视图清空。
 - **DSH 插件实测**：用真实 DSH headless 进程加载本仓库的 `cordis.patch.yml` + `index.js`，在独立端口/数据目录启动内嵌鲸桥，`mcp__whalebridge__whoami` 成功返回 `DSH`，`last_seen_via=mcp` 落库；退出后内嵌鲸桥随插件释放、端口关闭。
