@@ -1,6 +1,9 @@
 // All interface copy lives here. User-authored content (tasks, messages, project names) is never machine-translated.
 export const STRINGS = {
   zh: {
+    'nav.memories': '共享记忆', 'top.memories.title': '共享记忆', 'top.memories.sub': '项目资料、偏好与决策',
+    'nav.meetings': 'AI 会议室', 'top.meetings.title': 'AI 会议室', 'top.meetings.sub': '讨论议题，整理纪要',
+    'nav.backups': '备份中心', 'top.backups.title': '备份中心', 'top.backups.sub': '本地快照与数据恢复',
     'app.title': '鲸桥 · WhaleBridge',
     'brand.sub': 'WHALEBRIDGE',
     'nav.work': '工作台',
@@ -435,6 +438,9 @@ export const STRINGS = {
   },
 
   en: {
+    'nav.memories': 'Memory', 'top.memories.title': 'Memory', 'top.memories.sub': 'Project notes, preferences and decisions',
+    'nav.meetings': 'Meetings', 'top.meetings.title': 'Meetings', 'top.meetings.sub': 'Discuss topics and capture decisions',
+    'nav.backups': 'Backups', 'top.backups.title': 'Backups', 'top.backups.sub': 'Local snapshots and recovery',
     'app.title': 'WhaleBridge · 鲸桥',
     'brand.sub': 'WHALEBRIDGE',
     'nav.work': 'Workspace',

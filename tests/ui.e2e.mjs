@@ -11,7 +11,14 @@ const require = createRequire(process.env.WHALEBRIDGE_PLAYWRIGHT || path.join(ro
 const { chromium } = require('playwright');
 const shots = process.env.WB_TEST_SHOTS || path.join(root, 'screenshots'); fs.mkdirSync(shots, { recursive: true });
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-ui-'));
-const hub = await createHub({ dataDir, port: 0, wakeConfig: { enabled: true, coordinator: '', agentWake: false }, wakeRunner: async () => ({ status: 'done', detail: 'test stub' }) });
+const hub = await createHub({ dataDir, port: 0, wakeConfig: { enabled: true, coordinator: '', agentWake: false }, wakeRunner: async (id,prompt,ctx) => {
+  if(ctx.jobs[0].role==='meeting'){
+    const [,meeting,key]=prompt.match(/id=(\d+)，key=([a-f0-9-]+)/);
+    hub.domain.callTool(hub.domain.actorRow(id),'meeting_reply',{id:Number(meeting),key,
+      body:prompt.includes('你是主持人')?'共识：先验证备份可恢复。\n分歧：保留周期。\n行动建议：在隔离数据库里演练恢复。':'建议结合团队工作频率设置备份周期。'});
+  }
+  return {status:'done', detail:'test stub'};
+} });
 const info = await hub.start();
 const base = info.url;
 const humanToken = hub.secrets.humanToken;
@@ -329,7 +336,7 @@ try {
   await page.waitForSelector('.claim-row',{state:'detached'});
   ok(true,'operator can claim and release a file');
   ok((await page.locator('.agent-card').count()) === 3, 'three agent cards');
-  ok((await page.locator('.tool-chip').count()) === 17, '17 MCP tools listed');
+  ok((await page.locator('.tool-chip').count()) === 19, '19 MCP tools listed');
   ok((await page.locator('.wake-row').innerText()).includes('自动唤醒'), 'auto-wake control is visible');
   ok((await page.locator('.seg-btn.active[data-key="coordinator"]').innerText()).includes('关闭'), 'coordinator starts off in this isolated fixture');
   await page.click('[data-action="set-wake-config"][data-key="coordinator"][data-value="dsh"]');
@@ -465,6 +472,41 @@ try {
   hub.domain.postMessage(hub.domain.actorRow('dsh'),{channel:'lobby',body:'@human notify-test'});
   await page.waitForFunction(()=>window.testAlerts.length===1);
   ok(!(await page.evaluate(()=>window.testAlerts[0].opts.body)).includes('notify-test'),'mock desktop mention hides message content');
+  await page.click('[data-nav="memories"]');
+  await page.click('[data-op="add-memory"]');
+  await page.fill('.space-fields [name=title]','每次升级前备份');
+  await page.fill('.space-fields [name=body]','迁移数据库前先校验快照完整性。');
+  await page.check('.space-fields [name=pinned]');
+  await page.click('#modal-form button[type=submit]');
+  await waitText('#memory-grid','每次升级前备份');
+  ok(await page.locator('#memory-grid').innerText().then(s=>s.includes('已置顶')),'memory created and pinned');
+  await page.click('[data-nav="meetings"]');
+  await page.click('[data-op="start-room"]');
+  await page.fill('.space-fields [name=topic]','如何保障项目数据可恢复？');
+  await page.click('#modal-form button[type=submit]');
+  await waitText('.minutes','共识');
+  ok(await page.locator('.space-turn').count()===4,'three speakers and host minutes');
+  ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'mobile meeting room fits viewport');
+  await page.setViewportSize({width:1440,height:1000});
+  await shot('e2e-meetings.png');
+  await page.click('[data-op="room-task"]');
+  ok((await page.inputValue('#nt-description')).includes('行动建议'),'minutes prefill an editable draft');
+  await page.click('.modal-x');
+  await page.click('[data-op="room-save"]');
+  await page.click('#modal-form button[type=submit]');
+  await page.waitForSelector('#modal-form',{state:'detached'});
+  await page.click('[data-nav="memories"]');
+  await waitText('#memory-grid','行动建议');
+  await shot('e2e-memories.png');
+  await page.click('[data-nav="backups"]');
+  await page.click('[data-op="snapshot"]');
+  await page.waitForSelector('[data-ref^="manual-"]');
+  await shot('e2e-backups.png');
+  await page.click('[data-ref^="manual-"]');
+  await page.waitForSelector('.space-counts');
+  ok(await page.locator('.space-counts div').count()===6,'restore preview has six counters');
+  await page.click('.modal-x');
+  await page.setViewportSize({width:390,height:844});
   const ready=hub.db.prepare("SELECT id FROM tasks WHERE status='ready' LIMIT 1").get();
   hub.wake.setEnabled(false);
   hub.domain.dispatchTask(hub.domain.actorRow('human'),ready.id,{assignee:'dsh',reviewer:'codex'});

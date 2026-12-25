@@ -1,5 +1,5 @@
 // DSH bundle entry for WhaleBridge (鲸桥).
-// Starts a local, loopback-only WhaleBridge hub and registers its 17 MCP tools
+// Starts a local, loopback-only WhaleBridge hub and registers its 19 MCP tools
 // through the Host mcpManager. Everything stays on this machine.
 import fs from 'node:fs';
 import os from 'node:os';

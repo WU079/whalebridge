@@ -1,3 +1,5 @@
+import {beforeUpgrade,createBackups} from './backups.mjs';
+import {createWorkspace} from './workspace.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,7 +12,7 @@ import { createWakeManager } from './wake.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -80,11 +82,16 @@ function boolParam(value, fallback = null) {
 export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790, host = '127.0.0.1', seed = true, wakeRunner = null, wakeConfig = null } = {}) {
   const dataAbs = path.resolve(dataDir);
   fs.mkdirSync(dataAbs, { recursive: true });
+  beforeUpgrade(dataAbs);
   const db = openDatabase(path.join(dataAbs, 'hub.sqlite'));
   if (seed) seedStarterContent(db, { projectRoot: ROOT });
   const secrets = ensureSecrets(dataAbs, db);
   const domain = createDomain(db, { projectRoot: ROOT });
   const wake = createWakeManager({ db, domain, projectRoot: ROOT, runner: wakeRunner, dataDir: dataAbs });
+  const backups=createBackups(db,dataAbs,domain,wake);
+  const workspace=createWorkspace(db,domain,wake);
+  domain.setWorkspace(workspace);
+  wake.setWorkspace(workspace);
   if (wakeConfig && typeof wakeConfig === 'object') wake.setConfig(wakeConfig);
   domain.setWorkflowHook(wake.enqueueStep);
   domain.setOnMention((actor, message, info) => wake.enqueue(actor, message, info));
@@ -185,6 +192,27 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
       throw new HubError('这个接口只给工作台界面（用户）用；Agent 请调用 MCP 工具或 POST /api/tools/call。', 403, 'human_only');
     }
     const human = actor;
+    if(segs[1]==='backups'){
+      if(method==='GET' && segs.length===2) return sendJson(res,200,backups.state());
+      if(method==='GET' && segs[2]==='preview') return sendJson(res,200,backups.preview(url.searchParams.get('name')));
+      if(method==='POST' && segs.length===2) return sendJson(res,201,await backups.manual());
+      if(method==='PATCH' && segs.length===2) return sendJson(res,200,backups.configure(await readJsonBody(req)));
+      if(method==='POST' && segs[2]==='restore'){
+        const {name,confirmation}=await readJsonBody(req);
+        return sendJson(res,200,backups.restore(name,confirmation));
+      }
+    }
+    if(segs[1]==='memories'||segs[1]==='meetings'){
+      const memory=segs[1]==='memories';
+      if(method==='GET'){
+        const projectId=url.searchParams.get('projectId');
+        return sendJson(res,200,memory ? workspace.memory(human,{action:'list',projectId}) : {rooms:workspace.rooms(projectId)});
+      }
+      if(method==='POST'){
+        const input=await readJsonBody(req);
+        return sendJson(res,200,memory?workspace.memory(human,input):workspace.meeting(input));
+      }
+    }
     if (segs[1]==='monitor' && segs.length===2 && method==='GET') {
       sendJson(res,200,wake.monitor());
       return;
@@ -438,11 +466,15 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
     const actualPort = typeof address === 'object' && address ? address.port : port;
     boundInfo = { pid: process.pid, host, port: actualPort, url: `http://${host}:${actualPort}`, startedAt, version: VERSION };
     try { fs.writeFileSync(path.join(dataAbs, 'server.json'), JSON.stringify(boundInfo, null, 2) + '\n'); } catch { /* non-fatal */ }
+    workspace.start();
     wake.recover();
+    await backups.start();
     return boundInfo;
   }
 
   async function close() {
+    workspace.close();
+    await backups.close();
     try { await wake.close(); } catch { /* ignore */ }
     for (const client of [...sseClientSet]) { try { client.end(); } catch { /* ignore */ } }
     sseClientSet.clear();
@@ -450,5 +482,5 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
     try { db.close(); } catch { /* ignore */ }
   }
 
-  return { server, db, domain, secrets, wake, dataDir: dataAbs, start, close, get info() { return boundInfo; } };
+  return { server, db, domain, secrets, wake, backups, workspace, dataDir: dataAbs, start, close, get info() { return boundInfo; } };
 }

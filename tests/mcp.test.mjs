@@ -14,7 +14,7 @@ const MCP_SCRIPT = path.join(ROOT, 'src', 'mcp.mjs');
 
 const EXPECTED_TOOL_NAMES = [
   'whoami',
-  'get_inbox', 'read_attachment', 'file_claims',
+  'get_inbox', 'meeting_reply', 'project_memory', 'read_attachment', 'file_claims',
   'list_projects',
   'list_tasks',
   'get_task',
@@ -457,13 +457,13 @@ test('WhaleBridge MCP stdio bridge', async (t) => {
     assert.deepEqual(await rpcOk(dsh, 'ping'), {}, '未知方法报错后 ping 仍应可用');
   });
 
-  await t.test('tools/list exposes exactly the 17 expected tools and no human-gate tools', async () => {
+  await t.test('tools/list exposes exactly the 19 expected tools and no human-gate tools', async () => {
     const dshList = await rpcOk(dsh, 'tools/list');
     const codexList = await rpcOk(codex, 'tools/list');
     assert.ok(Array.isArray(dshList.tools));
-    assert.equal(dshList.tools.length, 17, 'tools/list 应正好 17 个工具');
+    assert.equal(dshList.tools.length, 19, 'tools/list 应正好 19 个工具');
     const names = dshList.tools.map((tool) => tool.name);
-    assert.equal(new Set(names).size, 17, '工具名不应重复');
+    assert.equal(new Set(names).size, 19, '工具名不应重复');
     assert.deepEqual([...names].sort(), [...EXPECTED_TOOL_NAMES].sort(), '工具名应齐全');
 
     for (const tool of dshList.tools) {

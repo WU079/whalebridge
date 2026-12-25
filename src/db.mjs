@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const SCHEMA_VERSION = '7';
+export const SCHEMA_VERSION = '8';
 
 export const ACTORS = [
   {
@@ -234,6 +234,27 @@ function migrate(db) {
 
   const now = new Date().toISOString();
   db.exec('CREATE TABLE IF NOT EXISTS avatars (actor_id TEXT PRIMARY KEY REFERENCES agents(id), image TEXT NOT NULL)');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS memories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL REFERENCES projects(id),
+      category TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, source TEXT NOT NULL,
+      author_id TEXT NOT NULL REFERENCES agents(id), editor_id TEXT NOT NULL REFERENCES agents(id),
+      status TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS memory_project ON memories(project_id,status,pinned,updated_at);
+    CREATE TABLE IF NOT EXISTS meetings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL REFERENCES projects(id),
+      topic TEXT NOT NULL, participants TEXT NOT NULL, host TEXT NOT NULL, rounds INTEGER NOT NULL,
+      minutes INTEGER NOT NULL, deadline INTEGER NOT NULL, status TEXT NOT NULL, reason TEXT DEFAULT '',
+      turn_key TEXT, job_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS meeting_turns (
+      meeting_id INTEGER NOT NULL REFERENCES meetings(id) ON DELETE CASCADE, seq INTEGER NOT NULL,
+      agent_id TEXT NOT NULL REFERENCES agents(id), body TEXT NOT NULL, created_at TEXT NOT NULL,
+      PRIMARY KEY(meeting_id,seq)
+    );
+  `);
   db.exec(`CREATE TABLE IF NOT EXISTS file_claims(
     id INTEGER PRIMARY KEY AUTOINCREMENT, file_key TEXT UNIQUE NOT NULL, relative_path TEXT NOT NULL,
     actor_id TEXT NOT NULL REFERENCES agents(id), project_id TEXT REFERENCES projects(id),

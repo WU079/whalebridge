@@ -82,6 +82,7 @@ test('partial batch reply is checked separately in each channel',async t=>{
   });
   for (const channel of ['lobby','project:whalebridge']) d.postMessage(user,{channel,body:'@codex hi'});
   await tick();
+  await tick();
   const jobs=hub.wake.getState().jobs;
   assert.equal(jobs.find(j=>j.channel==='lobby').status,'done');
   assert.equal(jobs.find(j=>j.channel!=='lobby').status,'no_reply');

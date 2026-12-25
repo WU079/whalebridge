@@ -1,3 +1,4 @@
+import {workspaceViews} from './workspace.js';
 import * as sharing from './sharing.js';
 import { icon } from './icons.js';
 import { STRINGS, ACTOR_TEXT } from './i18n.js';
@@ -565,7 +566,7 @@ function sidebarHTML() {
       <span class="brand-text"><span class="brand-name">${state.lang === 'zh' ? '鲸桥' : 'WhaleBridge'}</span><span class="brand-sub">WHALEBRIDGE</span></span>
     </a>
     <div class="nav-group"><div class="nav-label">${escapeHtml(t('nav.work'))}</div>${navItem('overview', '#/overview', 'overview')}${navItem('projects', '#/projects', 'projects')}${navItem('board', '#/board', 'board')}${navItem('chat', '#/chat', 'chat')}</div>
-    <div class="nav-group"><div class="nav-label">${escapeHtml(t('nav.ops'))}</div>${navItem('runs', '#/runs', 'runs')}${navItem('agents', '#/agents', 'agents')}</div>
+    <div class="nav-group"><div class="nav-label">${escapeHtml(t('nav.ops'))}</div>${navItem('runs', '#/runs', 'runs')}${navItem('agents', '#/agents', 'agents')}${navItem('memories','#/memories','layers')}${navItem('meetings','#/meetings','users')}${navItem('backups','#/backups','shield')}</div>
     <div class="sidebar-foot">
       <div class="orbit-card"><div class="orbit-line"><span class="orbit-dot"></span><span>${escapeHtml(t('nav.localTitle'))}</span></div><div class="orbit-sub">${escapeHtml(t('nav.localSub'))}</div></div>
       <div class="who-row">${settingsButton()}${avatar(me, 'md')}<div class="who-text"><span class="who-name">${escapeHtml(me.name)}</span><span class="who-role">${escapeHtml(me.role || '')}</span></div><button type="button" class="theme-toggle" data-action="toggle-theme" title="${escapeHtml(themeTitle)}" aria-label="${escapeHtml(themeTitle)}">${icon(state.theme === 'dark' ? 'sun' : 'moon', 16)}</button></div>
@@ -666,13 +667,21 @@ function connectSSE() {
 }
 
 function handleServerEvent(ev) {
+  if(ev.type==='workspace.restored'){
+    try {
+      for (const k of Object.keys(localStorage)) if(k.startsWith('wb-read:'))localStorage.removeItem(k);
+      for (const k of Object.keys(sessionStorage)) if(k.startsWith('wb-draft:'))sessionStorage.removeItem(k);
+    } catch {}
+    location.reload();
+    return;
+  }
   if (ev.type==='claims.conflict') {
     const c=ev.conflicts[0];
     toast(ui('编辑冲突：','Edit conflict: ')+c.path+' · '+actorById(c.actorId).name+' / '+actorById(ev.actorId).name,'error');
   }
   if (ev.type === 'message.created' && ev.message) {
     const m = ev.message;
-    sharing.notify(m);
+    if(!m.channel.startsWith('meeting:')) sharing.notify(m);
     if (m.kind === 'message' && m.authorId !== 'human' && m.authorId !== 'system' && !state.toastSeen.has(m.id)) {
       if (Array.isArray(m.mentions) && m.mentions.includes('human') && !(state.view === 'chat' && state.chat.channel === m.channel)) {
         state.toastSeen.add(m.id);
@@ -882,6 +891,9 @@ async function renderView({ silent = false, keepScroll = false } = {}) {
       if (seq !== state.viewSeq || state.view !== view) return;
       state.runs = data.runs;
       html = data.more + runsHTML();
+    } else if (['memories','meetings','backups'].includes(view)) {
+      html=await workspace.render(view,seq);
+      if(seq!==state.viewSeq||state.view!==view)return;
     } else if (view === 'agents') {
       const [agentsData, studio, monitor] = await Promise.all([api('/api/agents'), api('/api/studio'),api('/api/monitor')]);
       if (seq !== state.viewSeq || state.view !== view) return;
@@ -1287,7 +1299,7 @@ async function showWakeHistory(button) {
   const labels = {queued:'排队中',running:'执行中',done:'已结束',dispatched:'已派发',failed:'失败',
     cancelled:'已停止',skipped:'已跳过',interrupted:'已中断',no_reply:'未回帖'};
   box.innerHTML = jobs.map(j => {
-    const retry = ['failed','interrupted','no_reply'].includes(j.status);
+    const retry = j.role!=='meeting' && ['failed','interrupted','no_reply'].includes(j.status);
     const seconds = j.startedAt ? Math.max(0,Math.round(((j.finishedAt ? Date.parse(j.finishedAt) : Date.now()) - Date.parse(j.startedAt))/1000)) : 0;
     return `<details><summary>#${j.id} · ${escapeHtml(j.agentName)} · ${escapeHtml(ui(labels[j.status] || j.status,j.status))} · ${seconds}s</summary>
       <small>${escapeHtml(j.channel)} · ${escapeHtml(fmtDateTime(j.createdAt))}</small>
@@ -1641,7 +1653,7 @@ function navigate(hash) {
 async function onRoute() {
   if (!state.me) return;
   const { name, params } = parseHash();
-  const allowed = ['overview', 'projects', 'board', 'chat', 'runs', 'agents'];
+  const allowed = ['overview', 'projects', 'board', 'chat', 'runs', 'agents','memories','meetings','backups'];
   state.view = allowed.includes(name) ? name : 'overview';
   state.params = params || {};
   if (state.view === 'board') state.board.project = state.params.project || 'all';
@@ -1770,6 +1782,7 @@ async function handleDocumentClick(e) {
   const action = el.dataset.action;
   try {
     switch (action) {
+      case 'workspace': await workspace.action(el); break;
       case 'chat-search': openChatSearch(); break;
       case 'older': await loadOlder(el); break;
       case 'load-page':
@@ -2010,6 +2023,7 @@ sharing.initSharing({ui,toast,key:fileKey,token:()=>state.token,title:channelDis
   visible:m=>m.taskId ? state.overlay?.id===m.taskId : !state.overlay && state.view==='chat' && state.chat.channel===m.channel,
   open:m=>{ if (state.modalOpen) closeModal(); if (m.taskId) openTask(m.taskId); else navigate('#/chat?channel='+encodeURIComponent(m.channel)); }
 });
+const workspace=workspaceViews({state,ui,api,openModal,closeModal,wireModalForm,renderView,toast,agentList,actorById,avatar,fmtDateTime,openNewTaskModal,navigate});
 init();
 
 function ui(zh, en) { return state.lang === 'zh' ? zh : en; }

@@ -1,6 +1,6 @@
 {
   "name": "dsh-whalebridge",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "鲸桥 WhaleBridge — 本地优先的多 Agent 协作与项目管理工作台，也是可安装的 DeepSeek Harness 插件。",
   "license": "MIT",
   "author": "WU079",
@@ -45,7 +45,7 @@
   ],
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning src/server.mjs",
-    "test": "node --disable-warning=ExperimentalWarning --test tests/api.test.mjs tests/mcp.test.mjs tests/wake.test.mjs tests/reliability.test.mjs",
+    "test": "node --disable-warning=ExperimentalWarning --test tests/api.test.mjs tests/mcp.test.mjs tests/wake.test.mjs tests/reliability.test.mjs tests/workspace.test.mjs",
     "test:ui": "node --disable-warning=ExperimentalWarning tests/ui.e2e.mjs"
   },
   "engines": {

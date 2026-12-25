@@ -76,7 +76,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
   let pendingEvents = null;
   const emit = event => pendingEvents ? pendingEvents.push(event) : emitter.emit('change', event);
   const claims=createClaims(db,projectRoot,emit);
-  let workflowHook = null;
+  let workflowHook = null, workspace;
 
   // Publish transitions only after the task, run, messages and wake job commit together.
   function transition(fn) {
@@ -348,7 +348,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
 
   function searchMessages(query, beforeId) {
     const q = text(query,'搜索词',{max:120,required:true});
-    const rows = db.prepare(`SELECT * FROM messages WHERE id < ? AND instr(lower(body),lower(?)) > 0
+    const rows = db.prepare(`SELECT * FROM messages WHERE channel NOT LIKE 'meeting:%' AND id < ? AND instr(lower(body),lower(?)) > 0
       ORDER BY id DESC LIMIT 31`).all(pageOffset(beforeId) || Number.MAX_SAFE_INTEGER,q);
     return {messages:rows.slice(0,30).map(messageOut), hasMore:rows.length>30};
   }
@@ -1002,6 +1002,8 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
   // ---------- MCP tool layer ----------
 
   const toolHandlers = {
+    project_memory(actor,args){requireAgent(actor);return workspace.memory(actor,args);},
+    meeting_reply(actor,args){requireAgent(actor);return workspace.speak(actor,args);},
     whoami(actor) {
       requireAgent(actor);
       const row = actorRow(actor.id);
@@ -1138,6 +1140,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
   }
 
   return {
+    transaction:transition, insertMessage, setWorkspace(value){workspace=value;},
     db, emitter, on: emitter.on.bind(emitter), emit,
     actorRow, actorOut, resolveActorRef, listAgents, markSeen, setIntegration,
     setWorkflowHook(fn) { workflowHook = fn; },
