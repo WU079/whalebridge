@@ -188,6 +188,66 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     };
   }
 
+  function nextAction(row, run) {
+    const step=run?.steps.find(s=>s.status==='in_progress');
+    const round=run?.steps.filter(s=>s.key==='implement').length || 0;
+    const state={round,stepId:step?.id??null,owner:'human',action:'dispatch'};
+    if (row.status==='done') return {...state,owner:null,action:'done'};
+    if (row.status==='backlog') return {...state,action:'plan'};
+    if (row.status==='ready') return state;
+    if (!step || (step.kind==='agent' && !step.assigneeId))
+      return {...state,action:step?.key==='review'?'missingReviewer':'checkRun'};
+    return {...state,owner:step.assigneeId||'human',action:step.key,
+      files:step.assigneeId?claims.alerts(row.id,step.assigneeId):[]};
+  }
+
+  // Step position isn't chronological for a preallocated human gate.
+  function handoffHistory(id) {
+    const rows=db.prepare(`SELECT s.*,r.handoff,r.id AS runId,
+      (SELECT count(*) FROM run_steps i WHERE i.run_id=s.run_id AND i.key='implement'
+        AND i.position<=s.position) AS round
+      FROM run_steps s JOIN runs r ON r.id=s.run_id
+      WHERE r.task_id=? AND s.status='done' AND s.key IN ('implement','review','human_gate')
+      ORDER BY r.rowid DESC,s.finished_at DESC,s.id DESC`).all(id);
+    // Pair each human decision with the corresponding passing review, even on tied timestamps.
+    const passed=new Map();
+    for(const s of rows.filter(s=>s.key==='review' && s.verdict==='pass').sort((a,b)=>a.id-b.id)){
+      if(!passed.has(s.runId)) passed.set(s.runId,[]);
+      passed.get(s.runId).push(s.round);
+    }
+    for(const s of rows.filter(s=>s.key==='human_gate').sort((a,b)=>a.id-b.id))
+      s.round=passed.get(s.runId)?.shift()??s.round;
+    const order={implement:1,review:2,human_gate:3};
+    rows.sort((a,b)=>a.runId===b.runId ? b.round-a.round || order[b.key]-order[a.key] : 0);
+    const seen=new Set();
+    return rows.map(s=>{
+      let delivery=parseJson(s.delivery,null);
+      if(s.key==='implement' && !seen.has(s.runId)){
+        if(!delivery && s.handoff) delivery={handoff:s.handoff};
+        seen.add(s.runId);
+      }
+      return {runId:s.runId,round:s.round,stepId:s.id,by:s.assignee||'human',at:s.finished_at,
+        kind:s.key,summary:s.summary,verdict:s.verdict,delivery};
+    });
+  }
+  function checkStep(step,input) {
+    if (input.stepId!==undefined && input.stepId!==step?.id)
+      throw new HubError('任务轮次已变化，请刷新任务并核对交接卡。',409,'stale_step');
+  }
+
+  function checkedSubmission(step,input) {
+    // Older tool schemas only allow summary. Support a separate first line for those clients.
+    const header=typeof input.summary==='string' && /^WB-STEP (\d+)\r?\n/.exec(input.summary);
+    if(header && input.stepId===undefined)
+      input={...input,stepId:Number(header[1]),summary:input.summary.slice(header[0].length)};
+    checkStep(step,input);
+    if(input.stepId===undefined && db.prepare(`SELECT 1 FROM run_steps s JOIN runs r ON r.id=s.run_id
+      WHERE r.task_id=(SELECT task_id FROM runs WHERE id=?) AND s.key=? AND s.assignee=?
+      AND s.id<>? AND s.started_at IS NOT NULL LIMIT 1`).get(step.run_id,step.key,step.assignee,step.id))
+      throw new HubError('任务曾退回或重派，请用 get_task 核对 task.next.stepId 并传入 stepId。旧工具可在 summary 首行单独写 WB-STEP 加空格和步骤编号。',409,'step_required');
+    return input;
+  }
+
   function taskOut(row) {
     if (!row) return null;
     const p = projectRow(row.project_id);
@@ -205,7 +265,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
       createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at,
       startedAt: row.started_at || null, completedAt: row.completed_at || null,
       activeRunId: row.active_run_id || null, activeRun,
-      commentCount, lastMessageAt: lastMsg?.created_at || null,
+      next: nextAction(row,activeRun), commentCount, lastMessageAt: lastMsg?.created_at || null,
       project: p ? { id: p.id, key: p.key, name: p.name, color: p.color } : null,
     };
   }
@@ -308,6 +368,8 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     if (!actor || actor.kind === 'system') throw new HubError('需要成员身份才能发言。', 401, 'unauthorized');
     const info = parseChannel(channel);
     const clean = text(body, '消息正文', { max: 8000, required: true });
+    if(actor.kind==='agent' && db.prepare("SELECT 1 FROM meetings WHERE status='running' AND instr(?,turn_key)>0 LIMIT 1").get(clean))
+      throw new HubError('会议邀请不能发到普通频道，请使用会议专用入口。',400);
     const mentionIds = resolveMentionIds(clean, mentions);
     if (replyTo !== null && (!Number.isSafeInteger(replyTo) || !db.prepare("SELECT 1 FROM messages WHERE id=? AND channel=? AND kind='message'").get(replyTo, info.channel))) {
       throw new HubError('只能引用当前频道的有效消息', 400, 'validation_error');
@@ -481,7 +543,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     const task = taskOut(row);
     const messages = db.prepare('SELECT * FROM messages WHERE channel = ? ORDER BY id ASC').all('task:' + id).map(messageOut);
     const runs = db.prepare('SELECT * FROM runs WHERE task_id = ? ORDER BY created_at DESC').all(id).map((r) => runOut(r));
-    return { task, messages, runs };
+    return { task, messages, runs, history:handoffHistory(id) };
   }
 
   function createTask(actor, input = {}) {
@@ -716,9 +778,14 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     const step = findInProgressStep(run.id);
     if (!step || step.kind !== 'agent') throw new HubError('当前没有可提交的实施步骤。', 409, 'invalid_state');
     if (step.key !== 'implement' || step.assignee !== actor.id) throw new HubError('当前步骤不是你的实施步骤，不能提交。', 409, 'invalid_step');
+    input=checkedSubmission(step,input);
     const summary = text(input.summary, 'summary', { max: 8000, required: true });
     const handoff = text(input.handoff, 'handoff', { max: 12000, fallback: '' });
     const now = iso();
+    const delivery={handoff};
+    for(const key of ['changes','verification','openIssues','nextSteps'])
+      delivery[key]=text(input[key],key,{max:2000});
+    db.prepare('UPDATE run_steps SET delivery=? WHERE id=?').run(JSON.stringify(delivery),step.id);
     const nextReview = db.prepare(`SELECT * FROM run_steps WHERE run_id = ? AND position > ? AND key = 'review' AND status = 'pending' ORDER BY position ASC LIMIT 1`).get(run.id, step.position);
     let reviewer = null;
     if (nextReview) {
@@ -778,6 +845,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     if (run.status !== 'running') throw new HubError('任务当前不等待同行评审。', 409, 'invalid_state');
     const step = db.prepare(`SELECT * FROM run_steps WHERE run_id = ? AND key = 'review' AND status = 'in_progress' ORDER BY position DESC LIMIT 1`).get(run.id);
     if (!step || step.assignee !== actor.id) throw new HubError('当前没有排队给你的评审步骤。', 409, 'invalid_step');
+    input=checkedSubmission(step,input);
     const verdict = input.verdict === 'pass' || input.verdict === 'changes' ? input.verdict : null;
     if (!verdict) throw new HubError('verdict 只能是 pass 或 changes。', 400, 'validation_error');
     const summary = text(input.summary, 'summary', { max: 8000, required: true });
@@ -814,6 +882,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     const run = activeRunFor(row);
     if (run.status === 'running') throw new HubError('还在等同行评审，暂时不能验收。', 409, 'invalid_state');
     if (run.status !== 'awaiting_human') throw new HubError('这轮运行不在「待用户验收」状态。', 409, 'invalid_state');
+    checkStep(findInProgressStep(run.id),input);
     const note = text(input.note, '验收备注', { max: 8000, fallback: '' });
     const now = iso();
     db.prepare(`UPDATE run_steps SET status = 'done', verdict = 'pass', summary = ?, finished_at = ? WHERE run_id = ? AND key = 'human_gate' AND status = 'in_progress'`).run(note || '验收通过', now, run.id);
@@ -835,6 +904,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     if (row.status !== 'review') throw new HubError('只有「评审中」的任务可以打回。', 409, 'invalid_state');
     const run = activeRunFor(row);
     if (run.status !== 'awaiting_human') throw new HubError('这轮运行现在不在等用户验收。', 409, 'invalid_state');
+    checkStep(findInProgressStep(run.id),input);
     const note = text(input.note, '打回原因', { max: 8000, required: true });
     const now = iso();
     db.prepare(`UPDATE run_steps SET status = 'done', verdict = 'changes', summary = ?, finished_at = ? WHERE run_id = ? AND key = 'human_gate' AND status = 'in_progress'`).run(note, now, run.id);
@@ -858,6 +928,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     if (!['in_progress', 'review'].includes(row.status)) throw new HubError('这个任务没有可以撤回的运行。', 409, 'invalid_state');
     const run = activeRunFor(row);
     if (!['running', 'awaiting_human'].includes(run.status)) throw new HubError('这轮运行已经结束，不用撤回。', 409, 'invalid_state');
+    checkStep(findInProgressStep(run.id),input);
     const note = text(input.note, '撤回原因', { max: 1000, fallback: '' });
     const now = iso();
     db.prepare(`UPDATE run_steps SET status = 'cancelled', finished_at = COALESCE(finished_at, ?) WHERE run_id = ? AND status IN ('pending', 'in_progress')`).run(now, run.id);
@@ -935,7 +1006,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
 
   function compactTask(task) {
     return {
-      id: task.id, title: task.title, status: task.status, statusLabel: task.statusLabel, priority: task.priority,
+      next: task.next, id: task.id, title: task.title, status: task.status, statusLabel: task.statusLabel, priority: task.priority,
       projectId: task.projectId, projectName: task.project?.name, assignee: task.assignee ? task.assignee.id : null,
       reviewer: task.reviewer ? task.reviewer.id : null, progress: task.progress, labels: task.labels,
       dueDate: task.dueDate, updatedAt: task.updatedAt, activeRunId: task.activeRunId, activeRunStatus: task.activeRun?.status || null,
@@ -965,6 +1036,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
       tasks: mine.map((t) => ({ ...compactTask(t), acceptance: truncate(t.acceptance, 600), activeRunId: t.activeRunId })),
       reviews: reviews.map((t) => ({ ...compactTask(t), acceptance: truncate(t.acceptance, 600), activeRunId: t.activeRunId })),
       mentions, hasMore, recentLobby: lobby,
+      fileHint:'next.files 非空时，expiring 请续期，expired 请重新登记，conflict 先与 holder 协调，未确认前勿覆盖。',
       hint: (hasMore ? '还有未读提及，继续调用 get_inbox。' : '') + '任务详情用 get_task；提交实施用 submit_for_review；评审结论用 submit_review；发消息用 post_message。',
     };
   }
@@ -996,6 +1068,10 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     const awaitingHuman = select(`SELECT t.* FROM tasks t JOIN runs r ON t.active_run_id=r.id
       WHERE t.status='review' AND r.status='awaiting_human' ORDER BY t.seq`);
     return { generatedAt:iso(), ...dashboardSummary(agents), projects:listProjects(), agents,
+      followUp:select(`SELECT t.* FROM tasks t LEFT JOIN runs r ON r.id=t.active_run_id
+        WHERE (t.status='review' AND coalesce(r.status,'')!='awaiting_human')
+        OR (t.status='ready' AND EXISTS(SELECT 1 FROM runs WHERE task_id=t.id)) ORDER BY t.updated_at DESC`),
+      pausedMeetings:db.prepare("SELECT id,topic,project_id,reason FROM meetings WHERE status='paused' ORDER BY updated_at DESC").all(),
       awaitingHuman, inProgress, recentActivity:listActivities(14) };
   }
 
@@ -1033,6 +1109,9 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
       const detail = getTaskDetail(actor, id);
       return {
         task: detail.task,
+        handoff:{latest:detail.history.find(s=>s.kind==='implement')||null,
+          lastReturn:detail.history.find(s=>s.verdict==='changes')||null,
+          lastReview:detail.history.find(s=>s.kind==='review')||null},
         comments: detail.messages.slice(-30),
         runs: detail.runs.map((r) => ({
           id: r.id, workflowName: r.workflowName, status: r.status, statusLabel: r.statusLabel, createdAt: r.createdAt,
@@ -1049,11 +1128,20 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     },
     read_messages(actor, args = {}) {
       const channel = text(args.channel, 'channel', { max: 100, required: true });
+      if(/^meeting:\d+$/.test(channel)){
+        requireAgent(actor);
+        return workspace.transcript(actor,Number(channel.slice(8)),args.afterId??0);
+      }
       return listMessages(channel, { limit: args.limit ?? 30, afterId: args.afterId ?? 0 });
     },
     file_claims(actor,args) { requireAgent(actor); return claims.manage(actor,args); },
     read_attachment(actor,args) { return attachments.readTool(args); },
     post_message(actor, args = {}) {
+      if(typeof args.channel==='string' && /^meeting:\d+$/.test(args.channel)){
+        requireAgent(actor);
+        const [key,...lines]=text(args.body,'body',{max:4100,required:true}).split(/\r?\n/);
+        return workspace.speak(actor,{id:Number(args.channel.slice(8)),key,body:lines.join('\n')},'post_message');
+      }
       const msg = postMessage(actor, { channel: text(args.channel, 'channel', { max: 100, required: true }), body: text(args.body, 'body', { max: 8000, required: true }), attachments: args.attachments, mentions: args.mentions, replyTo: args.replyTo });
       return { ok: true, message: msg };
     },
@@ -1090,7 +1178,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     submit_for_review(actor, args = {}) {
       requireAgent(actor);
       const taskId = text(args.taskId, 'taskId', { max: 80, required: true });
-      const detail = submitForReview(actor, taskId, { summary: args.summary, handoff: args.handoff, reviewer: args.reviewer });
+      const detail = submitForReview(actor, taskId, args);
       return {
         ok: true, taskId, status: detail.task.status, statusLabel: detail.task.statusLabel,
         reviewer: detail.task.reviewer ? detail.task.reviewer.id : null,
@@ -1101,7 +1189,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     submit_review(actor, args = {}) {
       requireAgent(actor);
       const taskId = text(args.taskId, 'taskId', { max: 80, required: true });
-      const detail = submitReview(actor, taskId, { verdict: args.verdict, summary: args.summary });
+      const detail = submitReview(actor, taskId, args);
       return {
         ok: true, taskId, verdict: args.verdict, status: detail.task.status, statusLabel: detail.task.statusLabel,
         runStatus: detail.task.activeRun?.status || null, next: args.verdict === 'pass' ? '等用户验收。' : '已退回给执行 Agent 返工。',

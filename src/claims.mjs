@@ -24,7 +24,27 @@ export function createClaims(db,projectRoot,emit) {
   const list=()=>db.prepare(`SELECT id,actor_id AS actorId,project_id AS projectId,task_id AS taskId,
     relative_path AS path, expires_at AS expiresAt FROM file_claims WHERE expires_at>? ORDER BY expires_at`).all(Date.now());
   function changed() { emit({type:'claims.updated'}); }
+  const warning=5*60000;
+  function alerts(taskId,actorId) {
+    const now=Date.now();
+    return db.prepare(`SELECT relative_path AS path,expires_at AS expiresAt,
+      CASE WHEN expires_at<=? THEN 'expired' ELSE 'expiring' END AS state,NULL AS holder
+      FROM file_claims WHERE task_id=? AND actor_id=? AND expires_at<=?
+      UNION ALL SELECT n.relative_path,c.expires_at,
+      CASE WHEN c.id IS NULL THEN 'expired' ELSE 'conflict' END,c.actor_id
+      FROM claim_notices n LEFT JOIN file_claims c ON c.file_key=n.file_key AND c.expires_at>?
+      WHERE n.task_id=? AND n.actor_id=?`).all(now,taskId,actorId,now+warning,now,taskId,actorId);
+  }
+  let checked=Date.now();
+  function tick(){
+    const now=Date.now();
+    const due=db.prepare(`SELECT 1 FROM file_claims WHERE (expires_at>? AND expires_at<=?)
+      OR (expires_at>? AND expires_at<=?) LIMIT 1`).get(checked,now,checked+warning,now+warning);
+    checked=now;
+    if(due) changed();
+  }
   function releaseTask(taskId,actorId=null) {
+    db.prepare('DELETE FROM claim_notices WHERE task_id=? AND (? IS NULL OR actor_id=?)').run(taskId,actorId,actorId);
     if(db.prepare('DELETE FROM file_claims WHERE task_id=? AND (? IS NULL OR actor_id=?)').run(taskId,actorId,actorId).changes) changed();
   }
   function manage(actor,{action='list',projectId,taskId,paths,id}) {
@@ -51,6 +71,8 @@ export function createClaims(db,projectRoot,emit) {
     db.exec('BEGIN IMMEDIATE');
     let conflicts;
     try {
+      db.prepare(`INSERT OR REPLACE INTO claim_notices
+        SELECT task_id,actor_id,file_key,relative_path FROM file_claims WHERE expires_at<=? AND task_id IS NOT NULL`).run(now);
       db.prepare('DELETE FROM file_claims WHERE expires_at<=?').run(now);
       const lookup=db.prepare('SELECT * FROM file_claims WHERE file_key=?');
       conflicts=[];
@@ -59,10 +81,15 @@ export function createClaims(db,projectRoot,emit) {
         if(held && (held.actor_id!==actor.id || held.task_id!==(taskId||null) || held.project_id!==(projectId||null)))
           conflicts.push({path:file,actorId:held.actor_id,taskId:held.task_id,expiresAt:held.expires_at});
       }
+      if(taskId && action==='claim' && conflicts.length){
+        const save=db.prepare('INSERT OR REPLACE INTO claim_notices VALUES(?,?,?,?)');
+        for(const [key,file] of files) if(conflicts.some(c=>c.path===file)) save.run(taskId,actor.id,key,file);
+      }
       if (!conflicts.length) {
         const write=db.prepare(`INSERT INTO file_claims(file_key,relative_path,actor_id,project_id,task_id,expires_at)
           VALUES(?,?,?,?,?,?) ON CONFLICT(file_key) DO UPDATE SET expires_at=excluded.expires_at`);
         for(const [key,file] of files) {
+          if(taskId) db.prepare('DELETE FROM claim_notices WHERE task_id=? AND actor_id=? AND file_key=?').run(taskId,actor.id,key);
           if(action==='claim') write.run(key,file,actor.id,projectId||null,taskId||null,now+ttl);
           else db.prepare('DELETE FROM file_claims WHERE file_key=? AND actor_id=?').run(key,actor.id);
         }
@@ -76,5 +103,5 @@ export function createClaims(db,projectRoot,emit) {
     changed();
     return {ok:true,claims:list()};
   }
-  return {list,manage,releaseTask};
+  return {list,manage,releaseTask,alerts,tick};
 }

@@ -56,13 +56,17 @@ test('dispatch rolls back invalid note, then each stage wakes just its owner',as
   await tick();
   d.submitReview(reviewer,id,{verdict:'changes',summary:'fix'});
   await tick();
-  d.submitForReview(worker,id,{summary:'revised'});
+  assert.throws(()=>d.submitForReview(worker,id,{summary:'stale'}),/stepId/);
+  d.submitForReview(worker,id,{summary:'WB-STEP '+d.getTaskDetail(user,id).task.next.stepId+'\nrevised'});
   await tick();
-  d.submitReview(reviewer,id,{verdict:'pass',summary:'ok'});
+  d.submitReview(reviewer,id,{stepId:d.getTaskDetail(user,id).task.next.stepId,verdict:'pass',summary:'ok'});
   await tick();
   assert.deepEqual(calls,['dsh','codex','dsh','codex']);
   assert.equal(d.getTaskDetail(user,id).task.activeRun.status,'awaiting_human');
-  d.requestChangesHuman(user,id,{note:'one more'});
+  const gate=d.getTaskDetail(user,id).task.next.stepId;
+  assert.throws(()=>d.approveTask(user,id,{stepId:gate+1}),/轮次已变化/);
+  d.requestChangesHuman(user,id,{note:'one more',stepId:gate});
+  assert.equal(d.getTaskDetail(user,id).history[0].round,2);
   await tick();
   assert.equal(calls.at(-1),'dsh');
 });
@@ -223,4 +227,55 @@ test('monitor exposes active work and only user can stop local or queued jobs',a
   await tick();
   assert.equal(hub.wake.monitor().active.length,0);
   assert.deepEqual(hub.wake.monitor().recent.map(j=>j.status),['cancelled','cancelled']);
+});
+
+test('handoff survives 35 comments, rework, cancellation and reassignment without consuming pending work',async t=>{
+  const {d,user,worker,reviewer,hub}=await fixture(t,null,false);
+  for(let n=0;n<3;n++){
+    const {id:taskId}=d.createTask(user,{title:'relay '+n,projectId:'whalebridge'});
+    const read=()=>d.callTool(worker,'get_task',{taskId});
+    const inbox=a=>d.callTool(a,'get_inbox');
+    d.dispatchTask(user,taskId,dispatch);
+    const stepId=read().task.next.stepId;
+    d.callTool(worker,'submit_for_review',{taskId,stepId,summary:'first',verification:'report/'+n,changes:'a.js',openIssues:'bug',nextSteps:'review'});
+    const review=inbox(reviewer).reviews.find(r=>r.id===taskId);
+    assert.equal(inbox(reviewer).reviews.find(r=>r.id===taskId).next.stepId,review.next.stepId);
+    d.callTool(reviewer,'submit_review',{taskId,stepId:review.next.stepId,verdict:'changes',summary:'fix '+n});
+    assert.throws(()=>d.callTool(worker,'submit_for_review',{taskId,stepId,summary:'late'}),/轮次已变化/);
+    assert.equal(read().task.next.round,2);
+    d.cancelRun(user,taskId);
+    assert.ok(d.getOverview().followUp.some(t=>t.id===taskId));
+    d.dispatchTask(user,taskId,{assignee:'codex',reviewer:'dsh'});
+    for(let i=0;i<35;i++)d.postMessage(user,{channel:'task:'+taskId,body:'noise '+i});
+    const snapshot=d.callTool(reviewer,'get_task',{taskId});
+    assert.equal(snapshot.comments.length,30);
+    assert.equal(snapshot.handoff.latest.delivery.verification,'report/'+n);
+    assert.equal(snapshot.handoff.lastReturn.summary,'fix '+n);
+    assert.equal(snapshot.task.next.owner,'codex');
+    assert.ok(!inbox(worker).tasks.some(t=>t.id===taskId));
+    assert.ok(inbox(reviewer).tasks.some(t=>t.id===taskId));
+  }
+  const backup=await hub.backups.manual();
+  const name=backup.entries.find(x=>x.kind==='manual').name;
+  hub.backups.restore(name,name);
+  assert.equal(hub.db.prepare('SELECT count(*) n FROM run_steps WHERE delivery IS NOT NULL').get().n,3);
+});
+
+test('file alerts follow renewal, expiry, takeover and release without treating claims as edits',async t=>{
+  const {d,user,worker,reviewer,id,hub}=await fixture(t,null,false);
+  d.dispatchTask(user,id,dispatch);
+  const claim=(a,taskId)=>d.callTool(a,'file_claims',{action:'claim',taskId,paths:['sample.txt']});
+  const alerts=()=>d.callTool(worker,'get_inbox').tasks.find(x=>x.id===id).next.files;
+  claim(worker,id);
+  hub.db.prepare('UPDATE file_claims SET expires_at=?').run(Date.now()+10000);
+  assert.equal(alerts()[0].state,'expiring');
+  claim(worker,id);
+  assert.deepEqual(alerts(),[]);
+  hub.db.exec('UPDATE file_claims SET expires_at=1');
+  assert.equal(alerts()[0].state,'expired');
+  claim(reviewer);
+  assert.equal(alerts()[0].holder,'codex');
+  assert.equal(alerts()[0].state,'conflict');
+  d.cancelRun(user,id);
+  assert.equal(hub.db.prepare('SELECT count(*) n FROM claim_notices').get().n,0);
 });

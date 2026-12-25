@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const SCHEMA_VERSION = '8';
+export const SCHEMA_VERSION = '9';
 
 export const ACTORS = [
   {
@@ -259,10 +259,17 @@ function migrate(db) {
     id INTEGER PRIMARY KEY AUTOINCREMENT, file_key TEXT UNIQUE NOT NULL, relative_path TEXT NOT NULL,
     actor_id TEXT NOT NULL REFERENCES agents(id), project_id TEXT REFERENCES projects(id),
     task_id TEXT REFERENCES tasks(id), expires_at INTEGER NOT NULL);`);
+  db.exec(`CREATE TABLE IF NOT EXISTS claim_notices(
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, actor_id TEXT NOT NULL,
+    file_key TEXT NOT NULL, relative_path TEXT NOT NULL, PRIMARY KEY(task_id,actor_id,file_key));`);
   db.exec(`CREATE TABLE IF NOT EXISTS attachments(
     id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     name TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
     CREATE INDEX IF NOT EXISTS attachments_message ON attachments(message_id);`);
+  for (const [table,column] of [['run_steps','delivery'],['meeting_turns','invited_at'],['meeting_turns','via']]) {
+    if (!db.prepare('PRAGMA table_info('+table+')').all().some(c=>c.name===column))
+      db.exec('ALTER TABLE '+table+' ADD COLUMN '+column+' TEXT');
+  }
   if (!db.prepare('PRAGMA table_info(messages)').all().some(c => c.name === 'reply_to')) {
     db.exec('ALTER TABLE messages ADD COLUMN reply_to INTEGER REFERENCES messages(id)');
   }

@@ -1010,3 +1010,17 @@ a { color: var(--accent); }
   .space-list { grid-template-columns:minmax(0,1fr); }
 }
 @media(min-width:761px) and (max-height:850px){ .sidebar-foot .orbit-card { display:none; } }
+
+.relay { border:1px solid var(--border); background:var(--accent-soft); padding:14px; border-radius:14px; overflow-wrap:anywhere; }
+.relay strong,.relay-status { color:var(--accent); font-size:12px; }
+.relay small { display:block; color:var(--text-2); margin:14px 0 6px; }
+.relay dl { display:grid; gap:6px; margin:0; font-size:13px; line-height:1.6; }
+.relay dl>div { display:grid; grid-template-columns: minmax(70px,22%) minmax(0,1fr); gap:8px; }
+.relay dt { color:var(--text-2); }
+.relay dd { margin:0; white-space:pre-wrap; }
+.relay summary { cursor:pointer; margin-top:12px; font-size:12px; }
+.relay-status { margin:7px 0; overflow-wrap:anywhere; }
+
+.relay-link { display:grid; gap:5px; text-align:left; width:100%; padding:10px 6px; border:0; border-top:1px solid var(--border); background:none; font:inherit; font-size:13px; color:var(--text); cursor:pointer; overflow-wrap:anywhere; }
+.relay-link span { color:var(--text-2); font-size:12px; }
+.relay-link:hover { background:var(--accent-soft); }

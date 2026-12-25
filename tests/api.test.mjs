@@ -199,9 +199,9 @@ test('WhaleBridge API, permissions and Cezar-style workflow', async (t) => {
     await t.test('second submission → reviewer pass → Awaiting owner (not done)', async () => {
       let r = await tool('dsh', 'report_progress', { taskId: 'LAB-1', message: '已补性能脚本', percent: 85 });
       assert.equal(r.status, 200);
-      r = await tool('dsh', 'submit_for_review', { taskId: 'LAB-1', summary: '已补性能验证。', handoff: 'p95=110ms' });
+      r = await tool('dsh', 'submit_for_review', { taskId: 'LAB-1', stepId:(await json('GET','/api/tasks/LAB-1',human)).task.next.stepId, summary: '已补性能验证。', handoff: 'p95=110ms' });
       assert.equal(r.status, 200);
-      r = await tool('codex', 'submit_review', { taskId: 'LAB-1', verdict: 'pass', summary: '复查通过。' });
+      r = await tool('codex', 'submit_review', { taskId: 'LAB-1', stepId:(await json('GET','/api/tasks/LAB-1',human)).task.next.stepId, verdict: 'pass', summary: '复查通过。' });
       assert.equal(r.status, 200);
       assert.equal(r.data.result.runStatus, 'awaiting_human');
       let detail = await json('GET', '/api/tasks/LAB-1', human);
@@ -221,9 +221,9 @@ test('WhaleBridge API, permissions and Cezar-style workflow', async (t) => {
       assert.equal(detail.task.activeRun.steps.length, 7);
       assert.equal(detail.task.activeRun.currentStep.key, 'implement');
       assert.equal(detail.task.activeRun.currentStep.name, '实施 · 第 3 轮');
-      const r3 = await tool('dsh', 'submit_for_review', { taskId: 'LAB-1', summary: '补了异常路径测试。' });
+      const r3 = await tool('dsh', 'submit_for_review', { taskId: 'LAB-1', stepId:(await json('GET','/api/tasks/LAB-1',human)).task.next.stepId, summary: '补了异常路径测试。' });
       assert.equal(r3.status, 200);
-      const r4 = await tool('codex', 'submit_review', { taskId: 'LAB-1', verdict: 'pass', summary: '通过。' });
+      const r4 = await tool('codex', 'submit_review', { taskId: 'LAB-1', stepId:(await json('GET','/api/tasks/LAB-1',human)).task.next.stepId, verdict: 'pass', summary: '通过。' });
       assert.equal(r4.status, 200);
     });
 

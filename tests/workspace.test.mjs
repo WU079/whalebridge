@@ -152,3 +152,51 @@ test('expired room rejects late input and pauses without retry',async t=>{
   assert.equal(m.turns.length,0);
   assert.equal(hub.wake.getState().jobs.length,1);
 });
+
+test('legacy meeting submission is private, single-use and keeps long turns including the last character',async t=>{
+  const {hub}=await fixture(t);
+  const {workspace:w,domain:d}=hub;
+  const {id}=w.meeting(create);
+  const channel='meeting:'+id;
+  const key=hub.db.prepare('SELECT turn_key FROM meetings WHERE id=?').get(id).turn_key;
+  const say=actor=>d.callTool(d.actorRow(actor),'post_message',{channel,body:key+'\n'+'字'.repeat(3997)+'尾声!'});
+  assert.throws(()=>say('codex'));
+  assert.throws(()=>d.callTool(d.actorRow('dsh'),'post_message',{channel:'lobby',body:key+'\nwrong destination'}),/会议邀请/);
+  assert.ok(w.rooms(projectId)[0].invitation.created_at);
+  say('dsh');
+  assert.throws(()=>say('dsh'));
+  const [m]=w.rooms(projectId);
+  assert.equal(m.turns.length,1);
+  assert.equal(m.turns[0].via,'post_message');
+  assert.ok(m.turns[0].invited_at);
+  assert.ok(!JSON.stringify(m).includes(key));
+  assert.ok(w.prompt({channel,id:m.job_id}).includes('尾声!'));
+  assert.throws(()=>d.callTool(d.actorRow('dsh'),'read_messages',{channel}));
+  assert.equal(d.callTool(d.actorRow('codex'),'read_messages',{channel}).messages[0].body.length,4000);
+  w.meeting({action:'cancel',id});
+});
+
+test('very long multi-round Antigravity prompt uses complete ordered pages',async t=>{
+  const {hub}=await fixture(t);
+  const {workspace:w,domain:d,db}=hub;
+  const {id}=w.meeting({...create,participants:['dsh','codex','antigravity'],host:'antigravity',rounds:3});
+  const channel='meeting:'+id;
+  const expected=[];
+  for(let i=0;i<9;i++){
+    const [m]=w.rooms(projectId);
+    const key=db.prepare('SELECT turn_key FROM meetings WHERE id=?').get(id).turn_key;
+    const body='x'.repeat(3997)+'#'+i;
+    w.speak(d.actorRow(m.next),{id,key,body});
+    expected.push(body);
+  }
+  const [m]=w.rooms(projectId);
+  assert.match(w.prompt({channel,id:m.job_id}),/read_messages/);
+  const received=[];
+  for(let more=true;more;){
+    const page=d.callTool(d.actorRow('antigravity'),'read_messages',{channel,afterId:received.length});
+    received.push(...page.messages.map(x=>x.body));
+    more=page.hasMore;
+  }
+  assert.deepEqual(received,expected);
+  w.meeting({action:'cancel',id});
+});

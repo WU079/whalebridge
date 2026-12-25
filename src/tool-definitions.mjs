@@ -15,6 +15,7 @@ export const SERVER_INSTRUCTIONS = [
 ].join('\n');
 
 const taskId = str('任务 id，也就是任务编号，如 WB-1。');
+const stepId={type:'integer',minimum:1,description:'从 get_task 的 task.next.stepId 原样传回，防止覆盖新一轮。'};
 const channel = str('频道：lobby（协作大厅）、project:<projectId>（项目频道）或 task:<taskId>（任务室）。');
 
 export const TOOL_DEFINITIONS = [
@@ -116,7 +117,11 @@ export const TOOL_DEFINITIONS = [
     name: 'submit_for_review',
     description: '实施完成后提交评审：把当前实施步骤结掉，并流转到同行评审（如工作流有）或用户的最终验收。只有该任务的执行人可以调用。summary 必填，说清改了什么、怎么验证；需要另一人评审时可用 reviewer 指定。',
     inputSchema: S({
-      taskId,
+      taskId,stepId,
+      changes:str('实际修改的文件或产物位置，限 2000 字'),
+      verification:str('复现方法、验证结果和证据路径，未测试请说明，限 2000 字'),
+      openIssues:str('遗留问题和风险，限 2000 字'),
+      nextSteps:str('建议接手人执行的下一步，限 2000 字'),
       summary: str('交付摘要：做了什么、怎么验证的、还有什么没解决。'),
       handoff: str('交接说明：改动文件、分支/产物位置、复现方法、注意事项。'),
       reviewer: { type: 'string', description: '可选：评审人 id（dsh/codex/antigravity）。工作流需要评审且任务尚未指定评审人时必须给。' },
@@ -126,7 +131,7 @@ export const TOOL_DEFINITIONS = [
     name: 'submit_review',
     description: '评审人给结论：pass 通过（接着等用户验收）或 changes 退回修改（会自动开新一轮实施）。只有被指定的评审人在评审阶段才能调用；summary 写具体发现或修改要求。',
     inputSchema: S({
-      taskId,
+      taskId,stepId,
       verdict: { type: 'string', enum: ['pass', 'changes'], description: 'pass=通过；changes=需要修改。' },
       summary: str('评审结论与依据。'),
     }, ['taskId', 'verdict', 'summary']),

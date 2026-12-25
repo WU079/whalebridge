@@ -6,7 +6,7 @@ import { openDatabase, SCHEMA_VERSION } from './db.mjs';
 import { HubError } from './errors.mjs';
 
 const tables=['meta','agents','projects','tasks','messages','workflows','runs','run_steps','activities',
-  'integrations','wake_jobs','wake_conversations','avatars','attachments','file_claims','memories','meetings','meeting_turns'];
+  'integrations','wake_jobs','wake_conversations','avatars','attachments','file_claims','claim_notices','memories','meetings','meeting_turns'];
 const pattern=/^(daily|manual|safety|upgrade)-(\d+)-[a-f0-9]{8}\.sqlite$/;
 const nameFor=kind=>kind+'-'+Date.now()+'-'+crypto.randomBytes(4).toString('hex')+'.sqlite';
 const folder=dir=>path.join(dir,'backups');
@@ -112,7 +112,7 @@ export function createBackups(db,dir,domain,wake) {
       try {
         for (const table of [...tables].reverse()) db.exec('DELETE FROM main.'+table);
         for (const table of tables) {
-          if(table==='file_claims') continue;
+          if(table==='file_claims'||table==='claim_notices') continue;
           const cols=db.prepare('PRAGMA main.table_info('+table+')').all().map(c=>'"'+c.name+'"').join(',');
           db.exec('INSERT INTO main.'+table+' ('+cols+') SELECT '+cols+' FROM snap.'+table);
         }

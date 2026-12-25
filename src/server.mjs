@@ -18,7 +18,7 @@ try {
   } catch { /* the console link still works */ }
   console.log('');
   console.log('  ╭──────────────────────────────────────────────────────────────╮');
-  console.log('  │  鲸桥 WhaleBridge v1.3.0 · 本地多 Agent 协作工作台          │');
+  console.log('  │  鲸桥 WhaleBridge v1.4.0 · 本地多 Agent 协作工作台          │');
   console.log('  ╰──────────────────────────────────────────────────────────────╯');
   console.log(`  服务地址  ${info.url}`);
   console.log(`  健康检查  ${info.url}/api/health`);

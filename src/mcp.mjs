@@ -83,7 +83,7 @@ async function handleRequest(msg) {
         ok({
           protocolVersion: requested || '2025-06-18',
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'whalebridge', version: '1.3.0' },
+          serverInfo: { name: 'whalebridge', version: '1.4.0' },
           instructions: SERVER_INSTRUCTIONS,
         });
         return;

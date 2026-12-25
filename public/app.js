@@ -490,6 +490,47 @@ function taskActionRowHTML(task) {
   return `<div class="drawer-actions">${parts.join('')}</div>`;
 }
 
+function actionLabel(next) {
+  const labels={
+    plan:ui('整理需求','Plan'),dispatch:ui('等待派活','Dispatch'),implement:ui('实施','Implement'),
+    review:ui('同行评审','Review'),human_gate:ui('等待验收','Approve'),done:ui('已完成','Done'),
+    missingReviewer:ui('缺少评审人，请撤回后重派','Reviewer missing, cancel and redispatch'),
+    checkRun:ui('步骤异常，请检查运行','Check workflow')
+  };
+  return [next.round?ui('第 '+next.round+' 轮','Round '+next.round):'',actorById(next.owner)?.name,labels[next.action]].filter(Boolean).join(' · ');
+}
+
+function fileWarnings(next) {
+  return (next.files||[]).map(f=>{
+    const warning=f.state==='conflict'?ui('暂停编辑，先协调','Coordinate before editing')+' · '+actorById(f.holder).name:
+      f.state==='expired'?ui('占用已过期，编辑前重新登记','Expired, reclaim before editing'):
+      ui('占用即将到期，请续期','Renew soon')+' · '+fmtDateTime(new Date(f.expiresAt).toISOString());
+    return `<div class="relay-status">${escapeHtml(f.path+' · '+warning)}</div>`;
+  }).join('');
+}
+
+function handoffCard({task,history=[]}) {
+  const latest=history.find(s=>s.kind==='implement');
+  const returned=history.find(s=>s.verdict==='changes');
+  const source=s=>escapeHtml([s.runId,ui('第 '+s.round+' 轮','Round '+s.round),actorById(s.by)?.name,fmtDateTime(s.at)].join(' · '));
+  const row=(label,value)=>`<div><dt>${label}</dt><dd>${escapeHtml(value||ui('未记录','Unknown'))}</dd></div>`;
+  const entry=s=>{
+    const d=s.delivery||{};
+    const label=s.kind==='implement'?ui('交付','Delivery'):s.verdict==='changes'?ui('退回原因','Returned'):ui('通过','Passed');
+    return `<small>${source(s)}</small><dl>${row(label,s.summary)}
+      ${s.kind==='implement'?row(ui('实际改动','Changes'),d.changes)+row(ui('验证与证据','Verification'),d.verification)+
+      row(ui('遗留问题','Open issues'),d.openIssues)+row(ui('建议下一步','Next steps'),d.nextSteps)+
+      (d.handoff?row(ui('补充说明','Notes'),d.handoff):''):''}</dl>`;
+  };
+  const featured=history.filter(s=>s===latest||s===returned||s===history[0]);
+  const older=history.filter(s=>!featured.includes(s));
+  return `<section class="detail-section relay"><h3>${icon('flow',15)}${ui('任务交接','Handoff')}</h3>
+    <strong>${escapeHtml(actionLabel(task.next))}</strong>${fileWarnings(task.next)}
+    ${featured.map(entry).join('')}
+    ${older.length?`<details><summary>${ui('更早记录','Earlier entries')} · ${older.length}</summary>${older.map(entry).join('')}</details>`:''}
+  </section>`;
+}
+
 function taskDrawerHTML(detail) {
   const { task, messages, runs } = detail;
   const run = task.activeRun || runs[0] || null;
@@ -510,6 +551,7 @@ function taskDrawerHTML(detail) {
     <div class="drawer-scroll" id="drawer-scroll"><div class="drawer-body">
       <div class="drawer-main">
         ${banner}
+        ${handoffCard(detail)}
         <section class="detail-section"><h3>${icon('fileText', 15)}${escapeHtml(t('drawer.description'))}</h3>${desc}</section>
         <section class="detail-section"><h3>${icon('shield', 15)}${escapeHtml(t('drawer.acceptance'))}</h3>${acc}</section>
         ${run ? `<section class="detail-section"><h3>${icon('flow', 15)}${escapeHtml(t('drawer.run'))}</h3>${runPanelHTML(run, { compact: true })}</section>` : ''}
@@ -975,6 +1017,15 @@ function overviewHTML(data) {
     : `<div class="empty"><div class="empty-icon">${icon('check', 19)}</div><strong>${escapeHtml(t('ov.decisions.emptyTitle'))}</strong><span>${escapeHtml(t('ov.decisions.emptySub'))}</span></div>`;
   const decisionsCard = `<section class="card card-pad"><div class="section-head"><h2 class="section-title">${icon('shield', 17)}${escapeHtml(t('ov.decisions.title'))}<span class="count">${decisions}</span></h2><span class="section-note">${escapeHtml(t('ov.decisions.note'))}</span></div>${decisionsList}</section>`;
 
+  const followUp=[...(data.followUp||[]),...data.inProgress.filter(task=>task.next.files?.length||task.next.owner==='human')];
+  const paused=data.pausedMeetings||[];
+  const pendingCard=followUp.length+paused.length?`<section class="card card-pad relay-pending">
+    <div class="section-head"><h2 class="section-title">${icon('clock',17)}${ui('待跟进','Follow up')}<span class="count">${followUp.length+paused.length}</span></h2></div>
+    ${followUp.map(task=>`<button class="relay-link" data-action="open-task" data-task-id="${escapeHtml(task.id)}">
+      <b>${escapeHtml(task.id+' · '+task.title)}</b><span>${escapeHtml(actionLabel(task.next))}</span>${fileWarnings(task.next)}</button>`).join('')}
+    ${paused.map(m=>`<a class="relay-link" href="#/meetings?project=${encodeURIComponent(m.project_id)}&room=${m.id}">
+      <b>${ui('会议','Meeting')} #${m.id} · ${escapeHtml(m.topic)}</b><span>${escapeHtml(m.reason)}</span></a>`).join('')}
+    </section>`:'';
   const workingList = data.inProgress.length
     ? `<div class="work-list">${data.inProgress.map((task) => {
         const who = localizedActor(task.assignee);
@@ -1001,7 +1052,7 @@ function overviewHTML(data) {
   }).join('');
   const activityCard = `<section class="card card-pad"><div class="section-head"><h2 class="section-title">${icon('sparkles', 17)}${escapeHtml(t('ov.activity.title'))}</h2></div>${activityRows || `<div class="empty"><div class="empty-icon">${icon('activity', 19)}</div><span>${escapeHtml(t('ov.activity.empty'))}</span></div>`}</section>`;
 
-  return `${hero}${stats}<div class="overview-grid"><div class="stack">${decisionsCard}${workingCard}${projectCard}</div><div class="stack">${agentsCard}${activityCard}</div></div>`;
+  return `${hero}${stats}<div class="overview-grid"><div class="stack">${decisionsCard}${pendingCard}${workingCard}${projectCard}</div><div class="stack">${agentsCard}${activityCard}</div></div>`;
 }
 
 /* ---------- projects view ---------- */
@@ -1021,7 +1072,7 @@ function taskCardHTML(task) {
   const progressLine = task.status === 'in_progress' ? `<div class="task-progress-inline"><div class="progress"><i style="width:${Number(task.progress) || 0}%"></i></div><span>${Number(task.progress) || 0}%</span></div>` : '';
   const due = task.dueDate ? `<span class="metric">${icon('clock', 11)}${escapeHtml(dueLabel(task.dueDate))}</span>` : '';
   const awaitFlag = awaiting ? `<span class="metric task-await-flag">${icon('shield', 12)}${escapeHtml(t('board.awaitingFlag'))}</span>` : '';
-  return `<article class="task-card" data-action="open-task" data-task-id="${escapeHtml(task.id)}" data-project="${escapeHtml(task.projectId)}" data-assignee="${escapeHtml(task.assigneeId || '')}" data-status="${escapeHtml(task.status)}" ${draggable ? 'draggable="true"' : ''}><div class="task-card-top"><span class="task-key">${escapeHtml(task.id)}</span>${priorityBadge(task.priority)}</div><h3 class="task-card-title">${escapeHtml(task.title)}</h3>${task.labels?.length ? `<div class="task-labels">${task.labels.slice(0, 3).map((l) => `<span class="label-chip">${escapeHtml(l)}</span>`).join('')}${task.labels.length > 3 ? `<span class="label-chip">+${task.labels.length - 3}</span>` : ''}</div>` : ''}${progressLine}<div class="task-card-foot"><div class="task-people">${a ? `<span class="task-person">${avatar(a, 'xs')}<span class="name">${escapeHtml(a.name)}</span></span>` : `<span class="task-person unassigned">${avatar(null, 'xs')}<span class="name">${escapeHtml(t('drawer.unassigned'))}</span></span>`}${reviewer ? `<span class="task-person" title="${escapeHtml(t('drawer.meta.reviewer'))}">${avatar(reviewer, 'xs')}</span>` : ''}</div><div class="task-foot-right">${awaitFlag}${due}${task.commentCount ? `<span class="metric">${icon('comment', 11)}${task.commentCount}</span>` : ''}</div></div></article>`;
+  return `<article class="task-card" data-action="open-task" data-task-id="${escapeHtml(task.id)}" data-project="${escapeHtml(task.projectId)}" data-assignee="${escapeHtml(task.assigneeId || '')}" data-status="${escapeHtml(task.status)}" ${draggable ? 'draggable="true"' : ''}><div class="task-card-top"><span class="task-key">${escapeHtml(task.id)}</span>${priorityBadge(task.priority)}</div><h3 class="task-card-title">${escapeHtml(task.title)}</h3>${task.labels?.length ? `<div class="task-labels">${task.labels.slice(0, 3).map((l) => `<span class="label-chip">${escapeHtml(l)}</span>`).join('')}${task.labels.length > 3 ? `<span class="label-chip">+${task.labels.length - 3}</span>` : ''}</div>` : ''}${task.next.stepId?`<div class="relay-status">${escapeHtml(actionLabel(task.next))}</div>`:''}${progressLine}<div class="task-card-foot"><div class="task-people">${a ? `<span class="task-person">${avatar(a, 'xs')}<span class="name">${escapeHtml(a.name)}</span></span>` : `<span class="task-person unassigned">${avatar(null, 'xs')}<span class="name">${escapeHtml(t('drawer.unassigned'))}</span></span>`}${reviewer ? `<span class="task-person" title="${escapeHtml(t('drawer.meta.reviewer'))}">${avatar(reviewer, 'xs')}</span>` : ''}</div><div class="task-foot-right">${awaitFlag}${due}${task.commentCount ? `<span class="metric">${icon('comment', 11)}${task.commentCount}</span>` : ''}</div></div></article>`;
 }
 
 function boardHTML(tasks) {
@@ -1418,7 +1469,7 @@ async function openApproveModal(taskId) {
   const form = modal.querySelector('#modal-form');
   wireModalForm(form, async () => {
     const note = form.querySelector('#approve-note').value.trim();
-    const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/action`, { method: 'POST', body: { action: 'approve', note } });
+    const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/action`, { method: 'POST', body: { action: 'approve', note, stepId:task.next.stepId } });
     closeModal();
     toast(t('modal.approve.success'), 'success');
     await refreshAll();
@@ -1437,7 +1488,7 @@ async function openChangesModal(taskId) {
   wireModalForm(form, async () => {
     const note = form.querySelector('#changes-note').value.trim();
     if (!note) throw new Error(t('modal.changes.required'));
-    await api(`/api/tasks/${encodeURIComponent(taskId)}/action`, { method: 'POST', body: { action: 'request_changes', note } });
+    await api(`/api/tasks/${encodeURIComponent(taskId)}/action`, { method: 'POST', body: { action: 'request_changes', note, stepId:task.next.stepId } });
     closeModal();
     toast(t('modal.changes.success'), 'success');
     await refreshAll();
@@ -1454,7 +1505,7 @@ async function openCancelModal(taskId) {
   const form = modal.querySelector('#modal-form');
   wireModalForm(form, async () => {
     const note = form.querySelector('#cancel-note').value.trim();
-    await api(`/api/tasks/${encodeURIComponent(taskId)}/action`, { method: 'POST', body: { action: 'cancel', note } });
+    await api(`/api/tasks/${encodeURIComponent(taskId)}/action`, { method: 'POST', body: { action: 'cancel', note, stepId:task.next.stepId } });
     closeModal();
     toast(t('modal.cancel.success'), 'success');
     await refreshAll();
@@ -1656,6 +1707,7 @@ async function onRoute() {
   const allowed = ['overview', 'projects', 'board', 'chat', 'runs', 'agents','memories','meetings','backups'];
   state.view = allowed.includes(name) ? name : 'overview';
   state.params = params || {};
+  if (state.view === 'meetings' && state.params.project) workspace.selectProject(state.params.project);
   if (state.view === 'board') state.board.project = state.params.project || 'all';
   if (state.view === 'chat') state.chat.channel = state.params.channel || 'lobby';
   updateSidebarState();
@@ -2171,13 +2223,13 @@ function commandCenter(model) {
     const jobs=active.filter(j=>j.agentId===a.id);
     const assigned=model.assignments.filter(t=>t.agentId===a.id).map(t=>`<button type="button" class="ops-task" data-action="open-task" data-task-id="${escapeHtml(t.taskId)}">
       <b>${escapeHtml(t.taskId)} · ${t.role==='review'?ui('待评审','Review'):ui('负责实施','Implement')} · ${t.progress||0}%</b>
-      <span>${escapeHtml(t.title)}</span><small>${escapeHtml(t.workspace||'')}</small></button>`).join('');
+      <span>${escapeHtml(t.title)}</span>${fileWarnings(t)}<small>${escapeHtml(t.workspace||'')}</small></button>`).join('');
     const last=recent.find(j=>j.agentId===a.id);
     const pending=jobs.filter(j=>j.status==='queued').length;
     const work=jobs.map(j=>{
       const start=Date.parse(j.startedAt||j.createdAt);
       const name=j.taskId ? j.taskId+' · '+(j.title||'') : channelDisplayTitle(j.channel);
-      const label=j.role==='review'?ui('评审','Review'):j.role==='implement'?ui('实施','Implement'):j.role==='coordinator'?ui('值守','Routing'):ui('消息','Message');
+      const label=j.role==='meeting'?ui('会议','Meeting'):j.role==='review'?ui('评审','Review'):j.role==='implement'?ui('实施','Implement'):j.role==='coordinator'?ui('值守','Routing'):ui('消息','Message');
       return `<div class="ops-job">
         <div><b>${escapeHtml(name)}</b><small>${label} · ${status[j.status]} · <time data-since="${start}">${durationLabel(Date.now()-start)}</time></small>
         <small>${escapeHtml(j.workspace||'')}</small></div>

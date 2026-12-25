@@ -12,7 +12,7 @@ import { createWakeManager } from './wake.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
-const VERSION = '1.3.0';
+const VERSION = '1.4.0';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -453,6 +453,7 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
   });
 
   let boundInfo = null;
+  let claimTimer;
   async function start() {
     if (boundInfo) return boundInfo;
     await new Promise((resolve, reject) => {
@@ -466,6 +467,8 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
     const actualPort = typeof address === 'object' && address ? address.port : port;
     boundInfo = { pid: process.pid, host, port: actualPort, url: `http://${host}:${actualPort}`, startedAt, version: VERSION };
     try { fs.writeFileSync(path.join(dataAbs, 'server.json'), JSON.stringify(boundInfo, null, 2) + '\n'); } catch { /* non-fatal */ }
+    claimTimer=setInterval(domain.claims.tick,15000);
+    claimTimer.unref();
     workspace.start();
     wake.recover();
     await backups.start();
@@ -473,6 +476,7 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
   }
 
   async function close() {
+    clearInterval(claimTimer);
     workspace.close();
     await backups.close();
     try { await wake.close(); } catch { /* ignore */ }

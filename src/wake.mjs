@@ -95,7 +95,9 @@ function runProcess({ command, args, cwd, env, input = null, timeoutMs = 120000,
     child.on('error', (err) => finish({ code: null, signal: null, error: err?.message || String(err), timedOut, aborted, stdout, stderr }));
     child.on('close', (code, sig) => finish({ code, signal: sig, timedOut, aborted, stdout, stderr }));
     if (input !== null && child.stdin) {
-      try { child.stdin.write(input); child.stdin.end(); } catch { /* ignore */ }
+      // A short-lived CLI may close its pipe before a long transcript finishes writing.
+      child.stdin.on('error', () => {}); // process exit and receipt determine the outcome
+      child.stdin.end(input);
     }
   });
 }
@@ -248,10 +250,10 @@ async function runCodex(prompt, ctx) {
   const timeoutMs = resolveWakeTimeoutMs('codex');
   const res = await runProcess({
     command: exe,
-    args: ['exec', '--skip-git-repo-check', '--sandbox', sandbox, '-c', 'approval_policy="never"', '-C', workdir, prompt],
+    args: ['exec', '--skip-git-repo-check', '--sandbox', sandbox, '-c', 'approval_policy="never"', '-C', workdir, '-'],
     cwd: workdir,
     env: { ...process.env },
-    input: null,
+    input: prompt,
     timeoutMs,
     signal: ctx.signal,
   });
@@ -385,11 +387,11 @@ function buildWakePrompt(agent, jobs, { agentWake = true, maxDepth = 3, others =
     : `你是鲸桥 WhaleBridge 的成员「${agent.name}」（agent id: ${agent.id}）。用户或同伴刚刚在鲸桥里 @ 了你，鲸桥把你唤醒。`;
   const workflow = jobs[0]?.step_id;
   const taskSteps = workflow
-    ? '先调用 get_inbox 和 get_task 核对当前任务和步骤，若已撤回或已交接则停止。' +
+    ? `先调用 get_inbox 和 get_task 核对当前任务和步骤，若 task.next.stepId 与本次邀请的 ${workflow} 不一致、已撤回或已交接则停止。` +
       (jobs[0].role === 'review'
         ? '你是评审人。独立核实交付与验收标准，用 submit_review 提交 pass 或 changes 和具体证据。'
         : '你是执行人。按任务、备注和验收标准完成并验证工作，使用 report_progress 报进度，完成后调用 submit_for_review。') +
-      '若受阻，用 comment_on_task 说明原因。系统负责交接，不要另外 @ 下一位，不要代替用户验收。'
+      '提交时带上本次 get_task 返回的 task.next.stepId。旧工具无 stepId 时在 summary 首行单独写 WB-STEP 加空格和步骤编号。实施交付写明 changes、verification、openIssues、nextSteps。若受阻，用 comment_on_task 说明原因。系统负责交接，不要另外 @ 下一位，不要代替用户验收。'
     : coordinator
     ? `请你使用鲸桥 MCP（server「whalebridge」）工具和你的原生工具处理：
 1. 先调用 get_inbox 看收件箱；如果消息与任务有关，用 get_task 读对应任务的上下文。
@@ -505,6 +507,7 @@ export function createWakeManager({ db, domain, projectRoot = ROOT, runner = nul
     const assignments=db.prepare(`SELECT t.id AS taskId,t.title,t.progress,s.key AS role,s.assignee AS agentId,
       p.repo_path AS workspace FROM tasks t JOIN run_steps s ON s.run_id=t.active_run_id
       JOIN projects p ON t.project_id=p.id WHERE s.kind='agent' AND s.status='in_progress' ORDER BY t.updated_at DESC`).all();
+    for(const task of assignments) task.files=domain.claims.alerts(task.taskId,task.agentId);
     return {active,assignments,claims:domain.claims.list(),recent:listJobs(25)};
   }
 
@@ -820,6 +823,7 @@ export function createWakeManager({ db, domain, projectRoot = ROOT, runner = nul
       }
       const status = WAKE_STATUSES.has(result?.status) ? result.status : 'failed';
       let detail = cleanLine(result?.detail || '');
+      if(role==='meeting') detail=detail.replace(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi,'[redacted]');
       // Synchronous runs (DSH / Codex) are over when they return: drop the hand-off context so a
       // later, unrelated message from the same agent does not inherit this chain's depth or the
       // already-contacted teammate set. Antigravity returns 'dispatched' and keeps working in the

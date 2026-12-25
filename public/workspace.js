@@ -88,11 +88,12 @@ export function workspaceViews({state,ui,api,openModal,closeModal,wireModalForm,
     const active=m.status==='running',done=m.status==='done',paused=m.status==='paused';
     const action=(key,t)=>button('room-'+key,t,m.id);
     const status={running:ui('讨论中','Live'),paused:ui('已暂停','Paused'),done:ui('已完成','Completed'),cancelled:ui('已结束','Stopped')};
-    const turn=(t,i)=>`<div class="space-turn ${i===m.limit?'minutes':''}">${avatar(actorById(t.agent_id),'sm')}<div><b>${name(t.agent_id)} · ${i===m.limit?ui('会议纪要','Minutes'):ui('第 '+(1+Math.floor(i/m.participants.length))+' 轮','Round '+(1+Math.floor(i/m.participants.length)))}</b><small>${stamp(t.created_at)}</small><p>${esc(t.body)}</p></div></div>`;
+    const turn=(t,i)=>`<div class="space-turn ${i===m.limit?'minutes':''}">${avatar(actorById(t.agent_id),'sm')}<div><b>${name(t.agent_id)} · ${i===m.limit?ui('会议纪要','Minutes'):ui('第 '+(1+Math.floor(i/m.participants.length))+' 轮','Round '+(1+Math.floor(i/m.participants.length)))}</b><small>${t.invited_at?ui('邀请 ','Invited ')+stamp(t.invited_at)+' · ':''}${ui('已收稿 ','Received ')}${stamp(t.created_at)}${t.via==='post_message'?ui(' · 兼容提交，可刷新 MCP 工具列表',' · Compatibility mode, refresh MCP tools'):''}</small><p>${esc(t.body)}</p></div></div>`;
     return `<article class="card space-entry room-card">
       <div class="space-bar"><span class="space-tag">${status[m.status]} · ${m.turns.length} / ${m.limit+1}</span><small>#${m.id} · ${stamp(m.created_at)}</small></div>
       <h3>${esc(m.topic)}</h3><small>${ui('主持','Host')} · ${name(m.host)}　 ${m.participants.map(name).join(' → ')} · ${m.rounds} ${ui('轮','rounds')}</small>
       ${active?`<p>${ui('等待','Waiting for')} <b>${name(m.next)}</b> · ${ui('截止','Until')} ${stamp(m.deadline)}</p>`:''}
+      ${active&&m.invitation?`<div class="relay-status">${ui('邀请','Invited')} ${stamp(m.invitation.created_at)} · ${m.invitation.status==='queued'?ui('等待唤醒','Queued'):m.invitation.status==='dispatched'?ui('已发送，尚未确认','Sent, unconfirmed'):ui('尚未确认收稿','Receipt unconfirmed')}</div>`:''}
       ${!active&&m.reason?`<p>${esc(m.reason)}</p>`:''}
       ${done?turn(m.turns.at(-1),m.limit):''}
       ${m.turns.length?`<details ${active||paused?'open':''}><summary>${ui('发言记录','Transcript')}</summary>${m.turns.slice(0,m.limit).map(turn).join('')}</details>`:''}
@@ -111,7 +112,7 @@ export function workspaceViews({state,ui,api,openModal,closeModal,wireModalForm,
     const data=await api('/api/'+view+'?projectId='+encodeURIComponent(projectId));
     if(seq!==state.viewSeq)return '';
     if(view==='memories'){entries=data.entries;return memoryHTML();}
-    rooms=data.rooms;return meetingHTML();
+    rooms=data.rooms.sort((a,b)=>Number(b.id===Number(state.params.room))-Number(a.id===Number(state.params.room)));return meetingHTML();
   }
   document.addEventListener('change',e=>{
     if(e.target.id!=='space-project')return;
@@ -163,5 +164,5 @@ export function workspaceViews({state,ui,api,openModal,closeModal,wireModalForm,
       await send('meetings',{id:m.id,action:op.slice(5)});await refresh();
     }
   }
-  return {render,action};
+  return {render,action,selectProject:id=>{projectId=id;}};
 }
