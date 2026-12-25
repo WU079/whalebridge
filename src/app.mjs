@@ -10,7 +10,7 @@ import { createWakeManager } from './wake.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
-const VERSION = '1.0.0';
+const VERSION = '1.2.0';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -86,6 +86,7 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
   const domain = createDomain(db, { projectRoot: ROOT });
   const wake = createWakeManager({ db, domain, projectRoot: ROOT, runner: wakeRunner, dataDir: dataAbs });
   if (wakeConfig && typeof wakeConfig === 'object') wake.setConfig(wakeConfig);
+  domain.setWorkflowHook(wake.enqueueStep);
   domain.setOnMention((actor, message, info) => wake.enqueue(actor, message, info));
   const sseClientSet = new Set();
   const startedAt = new Date().toISOString();
@@ -174,7 +175,7 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
     }
 
     if (segs[1] === 'tools' && segs[2] === 'call' && method === 'POST') {
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req,14500000);
       const result = domain.callTool(actor, String(body.name || ''), body.arguments ?? body.args ?? {});
       sendJson(res, 200, { ok: true, result });
       return;
@@ -184,6 +185,28 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
       throw new HubError('这个接口只给工作台界面（用户）用；Agent 请调用 MCP 工具或 POST /api/tools/call。', 403, 'human_only');
     }
     const human = actor;
+    if (segs[1]==='monitor' && segs.length===2 && method==='GET') {
+      sendJson(res,200,wake.monitor());
+      return;
+    }
+    if (segs[1]==='claims' && segs.length===2 && method==='POST') {
+      sendJson(res,200,domain.claims.manage(human,await readJsonBody(req)));
+      return;
+    }
+    if (segs[1]==='wake' && segs[2]==='stop' && segs.length===3 && method==='POST') {
+      const {id}=await readJsonBody(req);
+      if (!Number.isSafeInteger(id)) throw new HubError('无效的唤醒编号');
+      sendJson(res,200,wake.stop(id));
+      return;
+    }
+    if (segs[1] === 'attachments' && segs.length === 3 && method === 'GET') {
+      const file = domain.attachments.read(Number(segs[2]));
+      res.writeHead(200,{...SECURITY_HEADERS,'cache-control':'private, no-store',
+        'content-type':file.mime,'content-length':file.data.length,
+        'content-disposition':"attachment; filename*=UTF-8''"+encodeURIComponent(file.name)});
+      res.end(file.data);
+      return;
+    }
 
     if (segs[1] === 'profiles' && segs.length === 3 && method === 'PATCH') {
       const profile = ACTORS.find(a => a.id === segs[2] && a.kind !== 'system');
@@ -212,7 +235,7 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
 
     if (segs[1] === 'bootstrap' && segs.length === 2 && method === 'GET') {
       const all = domain.listAgents();
-      const summary = domain.getOverview();
+      const summary = domain.dashboardSummary(all);
       sendJson(res, 200, {
         me: human,
         avatars: Object.fromEntries(db.prepare('SELECT actor_id, image FROM avatars').all().map(a => [a.actor_id, a.image])),
@@ -246,6 +269,16 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
       sendJson(res, 200, wake.getState());
       return;
     }
+    if (segs[1] === 'wake' && segs[2] === 'conversations' && segs.length === 3 && method === 'GET') {
+      sendJson(res,200,{conversations:wake.listConversations(50,Number(url.searchParams.get('offset')))});
+      return;
+    }
+    if (segs[1] === 'wake' && segs[2] === 'retry' && segs.length === 3 && method === 'POST') {
+      const { id } = await readJsonBody(req);
+      if (!Number.isSafeInteger(id)) throw new HubError('无效的唤醒编号',400,'validation_error');
+      sendJson(res,200,wake.retry(id));
+      return;
+    }
     if (segs[1] === 'wake' && segs[2] === 'config' && segs.length === 3 && method === 'PATCH') {
       const body = await readJsonBody(req);
       const patch = {};
@@ -277,7 +310,7 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
         const tasks = domain.listTasks(human, {
           projectId: sp.get('projectId') || undefined, status: sp.get('status') || undefined,
           assignee: sp.get('assignee') || undefined, reviewer: sp.get('reviewer') || undefined,
-          q: sp.get('q') || undefined, limit: sp.get('limit') || undefined,
+          q: sp.get('q') || undefined, offset:sp.get('offset'), limit: sp.get('limit') || undefined,
         });
         sendJson(res, 200, { tasks });
         return;
@@ -314,8 +347,8 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
         return;
       }
       if (segs.length === 4 && segs[3] === 'comments' && method === 'POST') {
-        const body = await readJsonBody(req);
-        const message = domain.postMessage(human, { channel: `task:${segs[2]}`, body: body.body, mentions: body.mentions });
+        const body = await readJsonBody(req, 14500000);
+        const message = domain.postMessage(human, { attachments: body.attachments, channel: `task:${segs[2]}`, body: body.body, mentions: body.mentions });
         sendJson(res, 201, { message });
         return;
       }
@@ -323,6 +356,11 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
 
     if (segs[1] === 'channels' && segs.length === 2 && method === 'GET') {
       sendJson(res, 200, { channels: domain.listChannels() });
+      return;
+    }
+
+    if (segs[1] === 'messages' && segs[2] === 'search' && method === 'GET') {
+      sendJson(res,200,domain.searchMessages(url.searchParams.get('q'),url.searchParams.get('beforeId')));
       return;
     }
 
@@ -335,8 +373,8 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
         return;
       }
       if (segs.length === 2 && method === 'POST') {
-        const body = await readJsonBody(req);
-        const message = domain.postMessage(human, { channel: body.channel, body: body.body, mentions: body.mentions, replyTo: body.replyTo });
+        const body = await readJsonBody(req, 14500000);
+        const message = domain.postMessage(human, { attachments: body.attachments, channel: body.channel, body: body.body, mentions: body.mentions, replyTo: body.replyTo });
         sendJson(res, 201, { message });
         return;
       }
@@ -350,7 +388,7 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
     if (segs[1] === 'runs') {
       if (segs.length === 2 && method === 'GET') {
         const sp = url.searchParams;
-        sendJson(res, 200, { runs: domain.listRuns({ taskId: sp.get('taskId') || undefined, projectId: sp.get('projectId') || undefined, status: sp.get('status') || undefined, limit: Number(sp.get('limit')) || 100 }) });
+        sendJson(res, 200, { runs: domain.listRuns({ offset:sp.get('offset'), taskId: sp.get('taskId') || undefined, projectId: sp.get('projectId') || undefined, status: sp.get('status') || undefined, limit: Number(sp.get('limit')) || 100 }) });
         return;
       }
       if (segs.length === 3 && method === 'GET') {
@@ -400,6 +438,7 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
     const actualPort = typeof address === 'object' && address ? address.port : port;
     boundInfo = { pid: process.pid, host, port: actualPort, url: `http://${host}:${actualPort}`, startedAt, version: VERSION };
     try { fs.writeFileSync(path.join(dataAbs, 'server.json'), JSON.stringify(boundInfo, null, 2) + '\n'); } catch { /* non-fatal */ }
+    wake.recover();
     return boundInfo;
   }
 

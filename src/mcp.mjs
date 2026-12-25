@@ -83,7 +83,7 @@ async function handleRequest(msg) {
         ok({
           protocolVersion: requested || '2025-06-18',
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'whalebridge', version: '1.0.0' },
+          serverInfo: { name: 'whalebridge', version: '1.2.0' },
           instructions: SERVER_INSTRUCTIONS,
         });
         return;
@@ -99,6 +99,7 @@ async function handleRequest(msg) {
         }
         try {
           const result = await callHub(name, input);
+          if (name === 'read_attachment' && result.type === 'image') { ok({content:[result]}); return; }
           ok({ content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] });
         } catch (err) {
           ok({ content: [{ type: 'text', text: `鲸桥工具 ${name} 失败：${err?.message || String(err)}` }], isError: true });

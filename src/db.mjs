@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const SCHEMA_VERSION = '5';
+export const SCHEMA_VERSION = '7';
 
 export const ACTORS = [
   {
@@ -234,8 +234,22 @@ function migrate(db) {
 
   const now = new Date().toISOString();
   db.exec('CREATE TABLE IF NOT EXISTS avatars (actor_id TEXT PRIMARY KEY REFERENCES agents(id), image TEXT NOT NULL)');
+  db.exec(`CREATE TABLE IF NOT EXISTS file_claims(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, file_key TEXT UNIQUE NOT NULL, relative_path TEXT NOT NULL,
+    actor_id TEXT NOT NULL REFERENCES agents(id), project_id TEXT REFERENCES projects(id),
+    task_id TEXT REFERENCES tasks(id), expires_at INTEGER NOT NULL);`);
+  db.exec(`CREATE TABLE IF NOT EXISTS attachments(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
+    CREATE INDEX IF NOT EXISTS attachments_message ON attachments(message_id);`);
   if (!db.prepare('PRAGMA table_info(messages)').all().some(c => c.name === 'reply_to')) {
     db.exec('ALTER TABLE messages ADD COLUMN reply_to INTEGER REFERENCES messages(id)');
+  }
+  if (!db.prepare('PRAGMA table_info(agents)').all().some(c => c.name === 'inbox_cursor')) {
+    db.exec(`BEGIN IMMEDIATE;
+      ALTER TABLE agents ADD COLUMN inbox_cursor INTEGER NOT NULL DEFAULT 0;
+      UPDATE agents SET inbox_cursor = COALESCE((SELECT max(id) FROM messages WHERE created_at <= agents.last_seen_at), 0);
+      COMMIT;`);
   }
   const upsertAgent = db.prepare(`
     INSERT INTO agents (id, name, handle, kind, role, description, color, glyph, capabilities, created_at)
@@ -264,6 +278,8 @@ function migrate(db) {
   // Upgrade wake_jobs created by v1.1 without dropping the existing audit rows.
   const wakeColumns = new Set(db.prepare(`PRAGMA table_info(wake_jobs)`).all().map((c) => c.name));
   const addWakeColumn = (name, ddl) => { if (!wakeColumns.has(name)) db.exec(`ALTER TABLE wake_jobs ADD COLUMN ${ddl}`); };
+  addWakeColumn('reply_floor', 'reply_floor INTEGER');
+  addWakeColumn('step_id', 'step_id INTEGER');
   addWakeColumn('chain_id', 'chain_id TEXT');
   addWakeColumn('depth', 'depth INTEGER NOT NULL DEFAULT 0');
   addWakeColumn('role', "role TEXT NOT NULL DEFAULT 'worker'");

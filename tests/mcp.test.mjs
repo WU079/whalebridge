@@ -14,7 +14,7 @@ const MCP_SCRIPT = path.join(ROOT, 'src', 'mcp.mjs');
 
 const EXPECTED_TOOL_NAMES = [
   'whoami',
-  'get_inbox',
+  'get_inbox', 'read_attachment', 'file_claims',
   'list_projects',
   'list_tasks',
   'get_task',
@@ -457,13 +457,13 @@ test('WhaleBridge MCP stdio bridge', async (t) => {
     assert.deepEqual(await rpcOk(dsh, 'ping'), {}, '未知方法报错后 ping 仍应可用');
   });
 
-  await t.test('tools/list exposes exactly the 15 expected tools and no human-gate tools', async () => {
+  await t.test('tools/list exposes exactly the 17 expected tools and no human-gate tools', async () => {
     const dshList = await rpcOk(dsh, 'tools/list');
     const codexList = await rpcOk(codex, 'tools/list');
     assert.ok(Array.isArray(dshList.tools));
-    assert.equal(dshList.tools.length, 15, 'tools/list 应正好 15 个工具');
+    assert.equal(dshList.tools.length, 17, 'tools/list 应正好 17 个工具');
     const names = dshList.tools.map((tool) => tool.name);
-    assert.equal(new Set(names).size, 15, '工具名不应重复');
+    assert.equal(new Set(names).size, 17, '工具名不应重复');
     assert.deepEqual([...names].sort(), [...EXPECTED_TOOL_NAMES].sort(), '工具名应齐全');
 
     for (const tool of dshList.tools) {
@@ -552,6 +552,18 @@ test('WhaleBridge MCP stdio bridge', async (t) => {
     assert.ok(mine.count >= 1);
     assert.equal(mine.tasks.every((task) => task.assignee === 'dsh'), true, 'assignee=me 过滤应生效');
     assert.ok(mine.tasks.some((task) => task.id === 'WB-1'));
+  });
+
+  await t.test('real stdio clients exchange an image and coordinate changes',async()=>{
+    const data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const sent=parseOk(await callTool(dsh,'post_message',{channel:'lobby',body:'preview',attachments:[{name:'preview.png',data}]}),'post_message');
+    const id=sent.message.attachments[0].id;
+    const image=await rpcOk(codex,'tools/call',{name:'read_attachment',arguments:{id}});
+    assert.deepEqual(image.content,[{type:'image',mimeType:'image/png',data}]);
+    const files=async (client,action)=>parseOk(await callTool(client,'file_claims',{action,paths:['src/app.mjs']}),'file_claims');
+    assert.equal((await files(dsh,'claim')).ok,true);
+    assert.equal((await files(codex,'claim')).ok,false);
+    assert.equal((await files(dsh,'release')).ok,true);
   });
 
   await t.test('post_message from dsh and codex persists messages with the correct author', async () => {

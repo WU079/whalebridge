@@ -75,10 +75,10 @@ test('WhaleBridge API, permissions and Cezar-style workflow', async (t) => {
       assert.equal(boot.projects[0].key, 'WB');
       assert.equal(boot.counts.total, 5);
       assert.equal(boot.counts.ready, 3);
-      assert.equal(boot.toolCount, 15);
+      assert.equal(boot.toolCount, 17);
       assert.deepEqual(boot.workflows.map((w) => w.id), ['standard', 'direct']);
       const studio = await json('GET', '/api/studio', human);
-      assert.equal(studio.tools.length, 15);
+      assert.equal(studio.tools.length, 17);
       assert.ok(studio.instructions.includes('鲸桥'));
       for (const name of ['get_inbox', 'submit_for_review', 'submit_review', 'post_message', 'report_progress']) {
         assert.ok(studio.tools.some((x) => x.name === name), name);

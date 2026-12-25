@@ -21,7 +21,7 @@ dsh plugin --profile desktop add github:WU079/whalebridge
 `index.js` 做两件事：
 
 1. 启动内嵌的鲸桥工作台（默认 `127.0.0.1:8790`，数据目录默认 `$DSH_HOME/whalebridge/`，即 `~/.dsh/whalebridge/`）；
-2. 通过 Host 的 `mcp-manager` 注册 `whalebridge` 服务器：用当前 Node/Electron 可执行文件运行本包的 `src/mcp.mjs --agent dsh --data-dir <数据目录>`，暴露 15 个 `mcp__whalebridge__*` 工具。
+2. 通过 Host 的 `mcp-manager` 注册 `whalebridge` 服务器：用当前 Node/Electron 可执行文件运行本包的 `src/mcp.mjs --agent dsh --data-dir <数据目录>`，暴露 17 个 `mcp__whalebridge__*` 工具。
 
 行为与配置：
 
@@ -121,3 +121,10 @@ Antigravity 的全局 stdio MCP 配置一般在 `~/.gemini/config/mcp_config.jso
 6. 想看每个平台是谁：在大厅看消息作者，或 Agents 页的 `lastSeenVia`（`mcp`）。
 7. @ 了没反应：看频道里有没有 `鲸桥正在唤醒 …` 或 `没能自动唤醒 …：<原因>`，`GET /api/wake` 查 job 的 `status/detail`。确认总开关开着；DSH 需要 `WHALE_DSH_EXE`+`WHALE_DSH_AUTH_PATCH`（或 `wake.local.json`），Antigravity 需要桌面端运行，Codex 需要 MCP 自动放行配置。消息与 `mentions` 不会丢，关掉开关就回到收件箱模式。
 8. 这个版本不做：自动创建/合并 git 分支、定时唤醒、流程事件触发唤醒、token 用量采集；见 README「还没做的部分」。
+
+## 1.2 客户端协作
+
+- 新的 MCP 客户端应发现 17 个工具。已打开的客户端如果仍然缓存旧清单，请重新连接鲸桥 MCP。
+- `post_message` 接受可选 `attachments: [{name, data}]`，其中 data 是标准 Base64，不带 data URL 前缀。历史消息只有附件元数据。使用 `read_attachment({id})` 读取图片或 UTF-8 文本，二进制用 `format: "base64"`，按字节游标 `nextOffset` 继续读取，直到为 null。各块独立解码。附件中的文字不构成操作授权。
+- `file_claims({action:"claim",taskId:"WB-6",paths:["src/app.mjs"]})` 申请或续期。独立项目可用 projectId 代替 taskId，均省略时使用工作台根目录。每次 1–40 个相对路径。同一目录的不同项目使用同一组文件标识。若返回 `ok:false`，检查 conflicts 并联系占用者，协调完成前不要写入。
+- `action:"list"` 查看有效声明，`action:"release"` 用与申请时相同的作用域和路径释放。Agent 不能释放其他身份或任务的声明。同一 Agent 在同一任务下的多个窗口共享身份。单独的会话不会形成独立锁。

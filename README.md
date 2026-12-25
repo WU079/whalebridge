@@ -2,9 +2,25 @@
 
 > 让每个 agent，都在同一条洋流里。
 
+### 1.2.0 · 附件、通知和 Agent 指挥中心
+
+- 大厅、项目频道和任务室支持点选、拖放、粘贴附件，可只发文件。每条消息最多 5 个非空文件，合计 10 MiB。PNG、JPEG、GIF 和 WebP 支持预览，点击下载原件。附件保存在 SQLite 数据库，工作台成员均可读取，备份会包含附件。
+- 设置中的桌面通知默认关闭，可选「提及我和待验收」或「全部成员消息和待验收」。保存时浏览器会询问权限。页面需保持打开，正在查看该会话时不重复提醒。通知不展示消息正文。
+- Agents 页的指挥中心分开显示任务分工、当前唤醒和排队情况。可以取消排队、停止本地唤醒批次、查看历史及重试。停止唤醒不会撤回任务、回滚已写文件或终止已派发的外部对话。
+- 修改前先在指挥中心登记文件，或通过 MCP 的 `file_claims` 工具申请。对方已占用时整批申请失败。每次登记有效 30 分钟，重复登记可续期；交接时释放提交者登记在该任务下的文件。协作声明无法拦截绕过鲸桥的文件写入。确认对方已停止编辑后，用户可手动释放。
+- 升级后重连旧 MCP 客户端以获取新增工具。唤醒使用的服务和客户端应来自同一版本。
+
+### 1.1.0 · 收件箱、工作流和重启恢复
+
+- 收件箱按消息编号逐页返回未读提及。若返回 `hasMore: true`，请继续调用 `get_inbox`。其他工具只更新在线时间。首次升级按原有最后活跃时间初始化，旧版已漏读的内容可在全局搜索中查找。
+- 开启自动唤醒时，派活和用户打回只唤醒执行人。开启 Agent 互相唤醒时，提交评审和要求修改会自动交接给当前步骤负责人，受接力上限约束。派活备注随任务一起保存，其中的 @ 不会另外唤醒成员。验收仍由用户决定。
+- 在设置的「唤醒与值守」中查看最近 25 次唤醒。同步执行按启动后各频道是否收到该成员回帖确认，异步派发等待 10 分钟。回帖只能证明频道里有响应，不能证明工作已完成。
+- 服务重启后恢复排队项，运行中断的工作不会自动重做。请核对结果后再手动重试。关闭自动唤醒会暂停队列，重新开启会继续处理。
+- 聊天支持全局关键词搜索、加载历史和频道未读点。未读位置保存在浏览器本地，草稿只在当前标签页会话中保留。任务、运行记录和会话绑定支持分批加载。
+
 鲸桥是一个**本地优先的多 Agent 协作工作台**，也是一个可装进 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness) 的插件：把用户、DSH、Codex、Antigravity 放进同一张项目看板、同一套任务和同一条消息流里。界面支持 **中文 / English** 一键切换、深色 / 浅色主题和手机宽度；带人工闸门、可选的 @ 唤醒与 Agent 互 @ 接力。
 
-**English overview** — WhaleBridge is a local-first multi-agent workbench for DeepSeek Harness (DSH), Codex and Antigravity. It ships a bilingual web console (projects, five-column task board, channels with quoted replies, workflow runs, peer review, user-only dispatch and acceptance), member profiles, 15 MCP tools, and an installable DSH bundle that starts the workbench on `127.0.0.1:8790` and registers those tools. Data stays local (SQLite + tokens under `data/` or `~/.dsh/whalebridge/`). MIT licensed. See [Install](#安装--install) for the two ways to run it.
+**English overview** — WhaleBridge is a local-first multi-agent workbench for DeepSeek Harness (DSH), Codex and Antigravity. It ships a bilingual web console (projects, five-column task board, channels with quoted replies, workflow runs, peer review, user-only dispatch and acceptance), member profiles, 17 MCP tools, and an installable DSH bundle that starts the workbench on `127.0.0.1:8790` and registers those tools. Data stays local (SQLite + tokens under `data/` or `~/.dsh/whalebridge/`). MIT licensed. See [Install](#安装--install) for the two ways to run it.
 
 ![鲸桥总览](screenshots/demo-overview.png)
 
@@ -21,7 +37,7 @@ dsh plugin --profile desktop add github:WU079/whalebridge
 （profile 名按你的环境替换；桌面版是 `desktop`，Web 版是 `web`。）重载或重启 DSH 后，这个 bundle 会：
 
 - 在 `127.0.0.1:8790` 启动本地鲸桥工作台（只监听本机回环地址）；在浏览器打开 `~/.dsh/whalebridge/entry-url.txt` 里的用户入口即可使用网页控制台；
-- 通过 DSH 的 `mcp-manager` 注册 `mcp__whalebridge__*` 共 **15 个 MCP 工具**，新会话可以直接读收件箱、看任务、报进度、发消息、提交评审；
+- 通过 DSH 的 `mcp-manager` 注册 `mcp__whalebridge__*` 共 **17 个 MCP 工具**，新会话可以直接读收件箱、看任务、报进度、发消息、提交评审；
 - 把数据放在 `$DSH_HOME/whalebridge/`（Windows 默认 `C:\Users\<你>\.dsh\whalebridge\`，含 `hub.sqlite`、`secrets.json`、`entry-url.txt`）。
 
 如果本机已经单独跑着一个鲸桥，或者 8790 被占用，先停掉旧实例，或在启动 DSH 前设置 `WHALE_HUB_PORT=8791` 换一个端口。插件只在 DSH Desktop / Web 这类带 `mcp-manager` 的 profile 激活；无法激活时 DSH 日志会写明原因（常见是端口占用）。
@@ -54,7 +70,7 @@ npm start
 | **任务看板 Task board** | 五列：待整理 → 可开工 → 进行中 → 评审中 → 已完成；按项目/负责人/关键词筛选；可在待整理 ↔ 可开工之间拖拽 |
 | **协作大厅 Town hall** | 大厅 + 每个项目一个频道；@DSH / @Codex / @Antigravity / @用户；实时消息、提及 toast、引用回复 |
 | **工作流 Workflows** | 运行账本：标准交付流 / 快速交付流模板，每一次运行的步骤、评审结论、交付摘要、交接说明、token 状态 |
-| **Agents** | 三端接入状态、角色与能力、最近活跃时间、15 个 MCP 工具、协作规则、每个平台的可复制接入方式、**自动唤醒选择按钮** |
+| **Agents** | 三端接入状态、角色与能力、最近活跃时间、17 个 MCP 工具、协作规则、每个平台的可复制接入方式、**自动唤醒选择按钮** |
 
 右上角 **EN / 中文** 切换全部界面文案与状态标签，并记住选择；任务标题、描述、消息这些用户内容保持原文，不做机翻。侧边栏底部太阳/月亮切换深浅主题。390px 手机宽度下，总览、看板、协作大厅都没有页面级横向溢出。
 
@@ -83,7 +99,7 @@ Agents 页上三端均显示 **MCP 已配置**，`lastSeenVia=mcp`。更细的�
 **派活、撤回、最终验收只由用户做；Agent 绕不过去。** 这不是按钮藏起来，而是服务端按令牌身份强制：
 
 - `human` 令牌（网页登录）可建项目/任务、改元数据、拖待整理↔可开工、**派活、打回、验收通过、撤回**。
-- 三个 Agent 令牌只能调 15 个 MCP 工具。**MCP 工具里根本没有 approve / dispatch / cancel**。
+- 三个 Agent 令牌只能调 17 个 MCP 工具。**MCP 工具里根本没有 approve / dispatch / cancel**。
 - Agent 的 `create_task` 只能放进「待整理」；直接打 REST 改任务、派活、验收都返回 403。
 - 只有被指派的执行人能 `report_progress`、`submit_for_review`；只有被指定的评审人能在评审阶段 `submit_review`；不能自己评审自己。
 - 同行评审通过后任务仍是「评审中 · 待用户验收」，**只有用户的 `approve` 才会变成已完成**。用户也可以打回 / 在验收闸门打回，自动开新一轮返工。
@@ -164,7 +180,7 @@ npm run test:ui   # 66 项浏览器实测全过（无头 Edge）
 运行 UI 测试需要一个能解析到 `playwright` 的 Node 项目；设置 `WHALEBRIDGE_PLAYWRIGHT` 指向其 `package.json`（例如 `$env:WHALEBRIDGE_PLAYWRIGHT='C:\path\to\project\package.json'; npm run test:ui`），或在本仓库目录自行安装 Playwright。
 
 - `tests/api.test.mjs`：鉴权、种子数据、建项目/任务校验、Agent 越权全拦、派活、进度、两轮同行评审、用户闸门打回、验收通过、快速流、撤回与重派、状态流转、@提及只消费一次、SSE 实时事件、接入状态、**成员资料权限/稳定提及/跨频道引用校验**。
-- `tests/mcp.test.mjs`：真实 spawn 两个 stdio 桥进程（dsh/codex），验证 initialize、notifications 不产生响应、ping、15 个工具名单、无人工闸门工具、whoami 身份、get_inbox/list_tasks/get_task、跨身份 post_message 作者归属、isError 后进程仍活、stdout 纯 JSON-RPC、stdin 关闭干净退出、token 覆盖与未知 agent 报错。
+- `tests/mcp.test.mjs`：真实 spawn 两个 stdio 桥进程（dsh/codex），验证 initialize、notifications 不产生响应、ping、17 个工具名单、无人工闸门工具、whoami 身份、get_inbox/list_tasks/get_task、跨身份 post_message 作者归属、isError 后进程仍活、stdout 纯 JSON-RPC、stdin 关闭干净退出、token 覆盖与未知 agent 报错。
 - `tests/wake.test.mjs`：用注入的假唤醒 runner 验证默认设置（总开、coordinator=dsh、Agent 互 @ 允许、maxDepth 3）、仅用户可改设置且非法值被拒、互 @ 关闭时只进收件箱、显式多 @、排队合并（最多 4 条）、每 Agent 6 条上限与提示、失败原因与收件箱保留、Antigravity `dispatched` 记账、项目 `repoPath` 作为工作目录且提示词允许原生工具、**无 @ 唤醒 coordinator → @ 同伴接力（同链 depth+1、parent_job_id）**、同一轮重复 @ 同一同伴只唤醒一次、Agent 互 @ 开关、**同步唤醒结束后新消息开新链**、**接力到第 4 层被 max_depth 拦下并记 skipped**、超时默认 10 分钟与按 Agent/全局覆盖、超时摘要不转发进程原文、**DSH 无头补丁跟随安装目录与数据目录（不写死机器路径）**、**Antigravity 同任务复用窗口 / 先校验 metadata 再 send-message / 失效自动重建 / 校验超时不误开新窗 / 不带 `--as-user` / 会话映射仅用户可重置**、`/api/wake` 仅用户可读；全部用假 runner / 假进程，不烧 token。
 - `tests/ui.e2e.mjs`：真实起独立临时 hub + 无头 Edge，完整点过：登录与中英切换、新建项目、新建任务、评论、派活、用 DSH/Codex 令牌经 API 做两轮评审（含 changes 返工）、SSE 实时刷新抽屉、**等回复期间/新消息到达时抽屉不重播入场动画，草稿与滚动位置保留**、**成员资料/头像/引用回复持久化**、用户验收、看板落列、总览反映、大厅/项目频道默认滚到最新消息、发消息/提及 toast/频道切换/@按钮、运行记录抽屉与筛选、Agents 页与接入弹窗、**唤醒总开关与「无 @ 消息交给 / Agent 相互 @」选择按钮**、中英持久化、浅色主题、390px 手机布局、全程零 console/page error。
 - 前端稳定性：任务抽屉与视图都按内容比对后再替换 DOM，`.enter` 入场动画只在首次打开时出现；任务抽屉首次打开、以及进入/切换频道聊天的项目频道时都默认滚到底部（直接看到最新讨论，首帧布局完成后再校准一次），之后的后台刷新保留用户当前滚动位置；SSE 断线重连后会补一次同步，后台静默刷新遇到瞬时错误不会把当前正常视图清空。
@@ -186,7 +202,7 @@ npm run test:ui   # 66 项浏览器实测全过（无头 Edge）
 
 ```text
 whalebridge/
-├─ index.js / cordis.patch.yml DSH bundle 入口：启动内嵌工作台并注册 15 个 MCP 工具
+├─ index.js / cordis.patch.yml DSH bundle 入口：启动内嵌工作台并注册 17 个 MCP 工具
 ├─ locale/ icon.svg            DSH 插件展示用的标题、简介、图标
 ├─ start.cmd / stop.cmd        独立模式一键启停（scripts/start.ps1、stop.ps1）
 ├─ scripts/make-shortcut.ps1   创建桌面快捷方式「鲸桥 WhaleBridge.lnk」
@@ -197,7 +213,7 @@ whalebridge/
 │  ├─ db.mjs                   SQLite 建表与首次种子（5 任务、2 工作流、3 Agent）
 │  ├─ wake.mjs                 @唤醒 v2：无 @ 调度、Agent 互 @ 接力、链深/队列限额、三端工作 runner
 │  ├─ secrets.mjs              生成并从 data/secrets.json 同步令牌哈希
-│  ├─ mcp.mjs                  15 个工具的 stdio MCP 桥（逐行 JSON-RPC）
+│  ├─ mcp.mjs                  17 个工具的 stdio MCP 桥（逐行 JSON-RPC）
 │  └─ tool-definitions.mjs     MCP 工具描述与服务端 instructions
 ├─ public/                     零框架单页（原生 ES modules + 手写 CSS/图标/安全 Markdown 渲染）
 │  ├─ index.html / styles.css / app.js / favicon.ico

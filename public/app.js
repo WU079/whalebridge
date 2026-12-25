@@ -1,3 +1,4 @@
+import * as sharing from './sharing.js';
 import { icon } from './icons.js';
 import { STRINGS, ACTOR_TEXT } from './i18n.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
@@ -411,7 +412,7 @@ function threadMessageHTML(m) {
   }
   const a = localizedActor(m.author) || { id: m.authorId, name: m.authorId, color: '#8fa8c2', glyph: '?', kind: 'agent' };
   const isHuman = a.kind === 'human';
-  return `<div class="thread-msg ${isHuman ? 'human' : 'agent'}">${avatar(a, 'sm')}<div class="thread-msg-body"><div class="thread-msg-head"><span class="thread-author">${escapeHtml(a.name)}</span><span class="role-chip ${isHuman ? 'human' : 'agent'}">${escapeHtml(isHuman ? t('role.human') : t('role.agent'))}</span><span class="thread-time">${escapeHtml(fmtDateTime(m.createdAt))}</span></div>${quoteHTML(m.replyTo)}${renderMD(m.body)}</div></div>`;
+  return `<div class="thread-msg ${isHuman ? 'human' : 'agent'}">${avatar(a, 'sm')}<div class="thread-msg-body"><div class="thread-msg-head"><span class="thread-author">${escapeHtml(a.name)}</span><span class="role-chip ${isHuman ? 'human' : 'agent'}">${escapeHtml(isHuman ? t('role.human') : t('role.agent'))}</span><span class="thread-time">${escapeHtml(fmtDateTime(m.createdAt))}</span></div>${quoteHTML(m.replyTo)}${renderMD(m.body)}${sharing.filesHTML(m)}</div></div>`;
 }
 
 function chatMessageHTML(m) {
@@ -420,7 +421,7 @@ function chatMessageHTML(m) {
   }
   const a = localizedActor(m.author) || { id: m.authorId, name: m.authorId, color: '#8fa8c2', glyph: '?', kind: 'agent' };
   const isHuman = a.kind === 'human';
-  return `<div class="chat-msg">${avatar(a, 'md')}<div class="chat-msg-main"><div class="chat-msg-head"><span class="author">${escapeHtml(a.name)}</span><span class="role-chip ${isHuman ? 'human' : 'agent'}">${escapeHtml(isHuman ? t('role.human') : t('role.agent'))}</span><span class="chat-msg-time">${escapeHtml(fmtTime(m.createdAt))}</span><button type="button" class="reply-link" data-action="reply" data-id="${m.id}">${ui("回复","Reply")}</button></div>${quoteHTML(m.replyTo)}<div class="chat-msg-body">${renderMD(m.body)}</div></div></div>`;
+  return `<div class="chat-msg">${avatar(a, 'md')}<div class="chat-msg-main"><div class="chat-msg-head"><span class="author">${escapeHtml(a.name)}</span><span class="role-chip ${isHuman ? 'human' : 'agent'}">${escapeHtml(isHuman ? t('role.human') : t('role.agent'))}</span><span class="chat-msg-time">${escapeHtml(fmtTime(m.createdAt))}</span><button type="button" class="reply-link" data-action="reply" data-id="${m.id}">${ui("回复","Reply")}</button></div>${quoteHTML(m.replyTo)}<div class="chat-msg-body">${renderMD(m.body)}${sharing.filesHTML(m)}</div></div></div>`;
 }
 
 function chatMessagesHTML(messages) {
@@ -436,7 +437,7 @@ function chatMessagesHTML(messages) {
 
 function composerHTML({ inputId, placeholder, sendAction, draft = '' }) {
   const mentions = agentList().map((a) => `<button type="button" class="mention-btn" data-action="insert-mention" data-target="${inputId}" data-mention="@${escapeHtml(a.name)}">@${escapeHtml(a.name)}</button>`).join('');
-  return `<div class="composer"><textarea id="${inputId}" rows="2" data-send="${sendAction}" placeholder="${escapeHtml(placeholder)}">${escapeHtml(draft)}</textarea><div class="composer-foot"><div class="composer-tools">${mentions}</div><div style="display:flex;align-items:center;gap:6px"><span class="composer-hint">Enter ↵</span><button type="button" class="btn btn-primary btn-sm" data-action="${sendAction}">${icon('send', 13)}${escapeHtml(t('common.send'))}</button></div></div></div>`;
+  return `<div class="composer"><div class="selected-files">${sharing.selectionHTML(fileKey(inputId))}</div><textarea id="${inputId}" rows="2" data-send="${sendAction}" placeholder="${escapeHtml(placeholder)}">${escapeHtml(draft)}</textarea><div class="composer-foot"><div class="composer-tools">${sharing.pickerHTML(inputId)}${mentions}</div><div style="display:flex;align-items:center;gap:6px"><span class="composer-hint">Enter ↵</span><button type="button" class="btn btn-primary btn-sm" data-action="${sendAction}">${icon('send', 13)}${escapeHtml(t('common.send'))}</button></div></div></div>`;
 }
 
 /* ---------- run / step rendering ---------- */
@@ -637,6 +638,7 @@ async function loadBootstrap() {
   state.counts = data.counts || state.counts;
   state.stats = data.stats || state.stats;
   state.wake = data.wake || state.wake;
+  state.convEnd = false;
   state.wakeConversations = data.wakeConversations || state.wakeConversations || [];
 }
 
@@ -664,8 +666,13 @@ function connectSSE() {
 }
 
 function handleServerEvent(ev) {
+  if (ev.type==='claims.conflict') {
+    const c=ev.conflicts[0];
+    toast(ui('编辑冲突：','Edit conflict: ')+c.path+' · '+actorById(c.actorId).name+' / '+actorById(ev.actorId).name,'error');
+  }
   if (ev.type === 'message.created' && ev.message) {
     const m = ev.message;
+    sharing.notify(m);
     if (m.kind === 'message' && m.authorId !== 'human' && m.authorId !== 'system' && !state.toastSeen.has(m.id)) {
       if (Array.isArray(m.mentions) && m.mentions.includes('human') && !(state.view === 'chat' && state.chat.channel === m.channel)) {
         state.toastSeen.add(m.id);
@@ -820,6 +827,19 @@ async function renderOverlay({ preserveFocus = false } = {}) {
 
 /* ---------- views: fetch & dispatch ---------- */
 
+const pageCounts = {tasks:1, runs:1};
+async function fetchPages(key, size, seq) {
+  const rows = new Map();
+  let more = '';
+  for (let page = 0; page < pageCounts[key] && state.viewSeq === seq; page++) {
+    const data = await api('/api/' + key + '?limit=' + size + '&offset=' + page * size);
+    for (const row of data[key]) rows.set(row.id, row);
+    if (data[key].length < size) break;
+    if (page === pageCounts[key]-1) more = `<button type="button" class="btn btn-soft btn-sm" data-action="load-page" data-key="${key}">${ui('已加载 '+rows.size+' 条 · 加载更多',rows.size+' loaded · Load more')}</button>`;
+  }
+  return { [key]: [...rows.values()], more };
+}
+
 async function renderView({ silent = false, keepScroll = false } = {}) {
   const viewEl = document.getElementById('view'); if (!viewEl) return;
   const seq = ++state.viewSeq;
@@ -842,10 +862,10 @@ async function renderView({ silent = false, keepScroll = false } = {}) {
       state.projects = data.projects;
       html = projectsHTML(data.projects);
     } else if (view === 'board') {
-      const data = await api('/api/tasks?limit=500');
+      const data = await fetchPages('tasks', 500, seq);
       if (seq !== state.viewSeq || state.view !== view) return;
       state.tasks = data.tasks;
-      html = boardHTML(data.tasks);
+      html = data.more + boardHTML(data.tasks);
     } else if (view === 'chat') {
       const chData = await api('/api/channels');
       if (seq !== state.viewSeq || state.view !== view) return;
@@ -855,20 +875,21 @@ async function renderView({ silent = false, keepScroll = false } = {}) {
       const msgData = await api(`/api/messages?channel=${encodeURIComponent(state.chat.channel)}&limit=100`);
       if (seq !== state.viewSeq || state.view !== view) return;
       state.chat.messages = msgData.messages;
+      state.chat.hasOlder = msgData.messages.length === 100;
       html = chatHTML();
     } else if (view === 'runs') {
-      const data = await api('/api/runs?limit=100');
+      const data = await fetchPages('runs', 100, seq);
       if (seq !== state.viewSeq || state.view !== view) return;
       state.runs = data.runs;
-      html = runsHTML();
+      html = data.more + runsHTML();
     } else if (view === 'agents') {
-      const [agentsData, studio] = await Promise.all([api('/api/agents'), api('/api/studio')]);
+      const [agentsData, studio, monitor] = await Promise.all([api('/api/agents'), api('/api/studio'),api('/api/monitor')]);
       if (seq !== state.viewSeq || state.view !== view) return;
       state.agents = agentsData.agents;
       state.actors = state.actors.map((a) => agentsData.agents.find((x) => x.id === a.id) || a);
       state.tools = studio.tools || [];
       state.toolCount = state.tools.length || state.toolCount;
-      html = agentsHTML();
+      html = agentsHTML(monitor);
     }
     if (html !== null && state.viewHtml !== html) {
       viewEl.innerHTML = html;
@@ -879,6 +900,8 @@ async function renderView({ silent = false, keepScroll = false } = {}) {
       } else if (view === 'chat') {
         renderChannelList();
         scrollChatToBottom();
+        document.getElementById('chat-messages')?.addEventListener('scroll',markChannelRead);
+        requestAnimationFrame(markChannelRead);
       }
     }
     if (keepScroll) window.scrollTo(0, prevY);
@@ -1050,12 +1073,74 @@ function setBoardProject(id) {
 
 /* ---------- chat view ---------- */
 
+function markChannelRead() {
+  const box = document.getElementById('chat-messages');
+  if (!box || state.view !== 'chat' || document.hidden || state.overlay || state.modalOpen ||
+      box.scrollHeight-box.scrollTop-box.clientHeight > 24) return;
+  const last = state.chat.messages.at(-1);
+  if (!last || last.channel !== state.chat.channel) return;
+  try {
+    const key = 'wb-read:'+last.channel;
+    if (Number(localStorage.getItem(key)) < last.id) {
+      localStorage.setItem(key,String(last.id));
+      renderChannelList();
+    }
+  } catch { /* storage unavailable */ }
+}
+document.addEventListener('visibilitychange',markChannelRead);
+window.addEventListener('storage',event=>{ if(event.key?.startsWith('wb-read:')) renderChannelList(); });
+
+function openChatSearch() {
+  const modal = openModal({title:ui('搜索全部消息','Search messages'),
+    subtitle:ui('大厅、项目频道和任务室','Lobby, project channels and task rooms'),
+    body: `<div class="prefs-row"><input id="chat-query" type="search" class="input" maxlength="120" placeholder="${ui('输入关键词','Enter keywords')}">
+      <button type="submit" class="btn btn-primary">${ui('搜索','Search')}</button></div>
+      <div class="form-error" role="alert"></div><div class="chat-hits"></div>`});
+  const hits = modal.querySelector('.chat-hits');
+  const query = modal.querySelector('#chat-query');
+  let cursor = 0;
+  let current = '';
+  wireModalForm(modal.querySelector('form'), async form=>{
+    const q = query.value.trim();
+    if (!q) return;
+    const more = form.dataset.more === 'yes' && q === current;
+    form.dataset.more = '';
+    const data = await api('/api/messages/search?q='+encodeURIComponent(q)+'&beforeId='+(more ? cursor : 0));
+    if (!more) hits.innerHTML = '';
+    current = q;
+    cursor = data.messages.at(-1)?.id || 0;
+    hits.querySelector('.search-next')?.remove();
+    for (const m of data.messages) {
+      const item = document.createElement('details');
+      item.innerHTML = `<summary><small>${escapeHtml(channelDisplayTitle(m.channel))} · ${escapeHtml(m.author?.name || m.authorId)} · ${escapeHtml(fmtDateTime(m.createdAt))}</small>
+        <div>${escapeHtml(truncateText(m.body,96))}</div></summary><p>${escapeHtml(m.body)}</p><button type="button" class="btn btn-soft btn-sm">${ui('打开会话','Open conversation')}</button>`;
+      item.querySelector('button').onclick = async () => {
+        closeModal();
+        if (m.taskId) await openTask(m.taskId);
+        else await chooseChannel(m.channel);
+      };
+      hits.append(item);
+    }
+    if (!hits.children.length) hits.textContent = ui('没有找到相关消息','No results');
+    if (data.hasMore) {
+      const next = document.createElement('button');
+      next.type='button';
+      next.className='btn btn-soft btn-sm search-next';
+      next.textContent=ui('更多结果','More results');
+      next.onclick=()=>{ form.dataset.more='yes'; form.requestSubmit(); };
+      hits.append(next);
+    }
+  });
+}
+
 function channelItemsHTML() {
   return state.channels.map((c) => {
+    let unread = false;
+    try { unread = c.lastAgentId > Number(localStorage.getItem('wb-read:'+c.channel)); } catch {}
     const active = c.channel === state.chat.channel;
     const p = c.projectId ? state.projects.find((x) => x.id === c.projectId) : null;
     const markColor = /^#[0-9a-fA-F]{6}$/.test(c.color || '') ? c.color : '#59d6e6';
-    return `<button type="button" class="channel-item ${active ? 'active' : ''}" data-action="choose-channel" data-channel="${escapeHtml(c.channel)}"><span class="channel-mark" style="color:${escapeHtml(markColor)};background:${hexToRgba(markColor, 0.15)};border:1px solid ${hexToRgba(markColor, 0.26)}">${c.kind === 'lobby' ? '#' : escapeHtml(p?.key || '#')}</span><span class="channel-item-main"><span class="channel-item-title"><span class="ctitle">${escapeHtml(channelDisplayTitle(c.channel))}</span><time>${escapeHtml(c.updatedAt ? timeAgo(c.updatedAt) : '')}</time></span><span class="channel-item-desc">${escapeHtml(channelSnippet(c))}</span></span></button>`;
+    return `<button type="button" class="channel-item ${active ? 'active' : ''}" data-action="choose-channel" data-channel="${escapeHtml(c.channel)}"><span class="channel-mark" style="color:${escapeHtml(markColor)};background:${hexToRgba(markColor, 0.15)};border:1px solid ${hexToRgba(markColor, 0.26)}">${c.kind === 'lobby' ? '#' : escapeHtml(p?.key || '#')}</span><span class="channel-item-main"><span class="channel-item-title"><span class="ctitle">${unread ? `<i class="unread-dot" title="${ui("未读","Unread")}"></i>` : ""}${escapeHtml(channelDisplayTitle(c.channel))}</span><time>${escapeHtml(c.updatedAt ? timeAgo(c.updatedAt) : '')}</time></span><span class="channel-item-desc">${escapeHtml(channelSnippet(c))}</span></span></button>`;
   }).join('');
 }
 
@@ -1089,8 +1174,13 @@ function chatHTML() {
   const members = [state.me, ...agentList()].filter(Boolean);
   const memberStack = members.map((a) => avatar(localizedActor(a), 'sm')).join('');
   const messages = state.chat.messages.length ? chatMessagesHTML(state.chat.messages) : `<div class="chat-empty">${icon('chat', 26)}<br>${escapeHtml(t('chat.emptyChannel'))}</div>`;
-  const draft = state.chat.drafts[state.chat.channel] || '';
-  return `<div class="chat-layout"><aside class="card channel-card"><div class="channel-head"><h3>${escapeHtml(t('chat.channels'))}</h3><span class="section-note">${state.channels.length}</span></div><div class="channel-list" id="channel-list">${channelItemsHTML()}</div><div class="channel-foot">${icon('shield', 13)} ${escapeHtml(t('chat.channelFoot'))}</div></aside><section class="card chat-panel"><div class="chat-head"><div class="chat-head-left"><span class="chat-hash">#</span><div><h2>${escapeHtml(title)}</h2><p>${escapeHtml(desc)}</p></div></div><div class="chat-members"><div class="avatar-stack">${memberStack}</div><span class="count">${escapeHtml(t('chat.memberCount', { n: members.length }))}</span></div></div><div id="job-strip" aria-live="polite">${jobStrip()}</div><div class="chat-messages" id="chat-messages">${messages}</div><div class="chat-composer"><div id="reply-preview">${quoteHTML(state.chat.replies[state.chat.channel], true)}</div>${composerHTML({ inputId: 'chat-composer-input', placeholder: t('chat.composerPlaceholder'), sendAction: 'send-chat-message', draft })}</div></section></div>`;
+  let draft = state.chat.drafts[state.chat.channel];
+  if (draft === undefined) {
+    try { draft = sessionStorage.getItem('wb-draft:'+state.chat.channel); } catch {}
+    state.chat.drafts[state.chat.channel] = draft || '';
+  }
+  draft ||= '';
+  return `<div class="chat-layout"><aside class="card channel-card"><div class="channel-head"><h3>${escapeHtml(t('chat.channels'))}</h3><button type="button" class="btn btn-soft btn-sm" data-action="chat-search">${icon("search",14)} ${ui("搜索","Search")}</button></div><div class="channel-list" id="channel-list">${channelItemsHTML()}</div><div class="channel-foot">${icon('shield', 13)} ${escapeHtml(t('chat.channelFoot'))}</div></aside><section class="card chat-panel"><div class="chat-head"><div class="chat-head-left"><span class="chat-hash">#</span><div><h2>${escapeHtml(title)}</h2><p>${escapeHtml(desc)}</p></div></div><div class="chat-members"><div class="avatar-stack">${memberStack}</div><span class="count">${escapeHtml(t('chat.memberCount', { n: members.length }))}</span></div></div><div id="job-strip" aria-live="polite">${jobStrip()}</div><div class="chat-messages" id="chat-messages">${olderButton()}${messages}</div><div class="chat-composer"><div id="reply-preview">${quoteHTML(state.chat.replies[state.chat.channel], true)}</div>${composerHTML({ inputId: 'chat-composer-input', placeholder: t('chat.composerPlaceholder'), sendAction: 'send-chat-message', draft })}</div></section></div>`;
 }
 
 async function chooseChannel(channel) {
@@ -1111,12 +1201,38 @@ async function refreshChatChannels() {
   } catch { /* non-fatal */ }
 }
 
+function olderButton() {
+  return state.chat.hasOlder ? `<button class="btn btn-ghost btn-sm" style="flex:none" data-action="older">${ui('加载更早的消息','Load older messages')}</button>` : '';
+}
+
+async function loadOlder(button) {
+  const {messages, channel} = state.chat;
+  if (!messages.length) return;
+  button.disabled = true;
+  try {
+    const page = await api('/api/messages?channel='+encodeURIComponent(channel)+'&limit=100&beforeId='+messages[0].id);
+    if (!button.isConnected || messages !== state.chat.messages || channel !== state.chat.channel) return;
+    const box = button.parentElement;
+    const y = box.scrollTop, height = box.scrollHeight;
+    messages.unshift(...page.messages);
+    state.chat.hasOlder = page.messages.length === 100;
+    box.innerHTML = olderButton()+chatMessagesHTML(messages);
+    box.scrollTop = y + box.scrollHeight - height;
+  } finally { button.disabled = false; }
+}
+
 async function syncChatIncremental() {
   if (state.view !== 'chat') return;
   const channel = state.chat.channel;
   const lastId = state.chat.messages.at(-1)?.id || 0;
   try {
-    const [data, chData] = await Promise.all([api(`/api/messages?channel=${encodeURIComponent(channel)}&afterId=${lastId}`), api('/api/channels')]);
+    const url = '/api/messages?channel='+encodeURIComponent(channel)+'&limit=100&afterId=';
+    const [data, chData] = await Promise.all([api(url+lastId), api('/api/channels')]);
+    let batch = data.messages;
+    while (lastId && batch.length === 100 && state.view === 'chat' && state.chat.channel === channel) {
+      batch = (await api(url + batch.at(-1).id)).messages;
+      data.messages.push(...batch);
+    }
     if (state.view !== 'chat' || state.chat.channel !== channel) return;
     state.channels = chData.channels;
     renderChannelList();
@@ -1130,6 +1246,7 @@ async function syncChatIncremental() {
       added++;
     }
     if (added && wasNearBottom) cont.scrollTop = cont.scrollHeight;
+    markChannelRead();
   } catch (err) { console.warn('[whalebridge] chat sync failed:', err); }
 }
 
@@ -1164,6 +1281,22 @@ function runsHTML() {
 
 /* ---------- agents view ---------- */
 
+async function showWakeHistory(button) {
+  const box = button.parentElement.querySelector('.wake-history');
+  const {jobs} = await api('/api/wake');
+  const labels = {queued:'排队中',running:'执行中',done:'已结束',dispatched:'已派发',failed:'失败',
+    cancelled:'已停止',skipped:'已跳过',interrupted:'已中断',no_reply:'未回帖'};
+  box.innerHTML = jobs.map(j => {
+    const retry = ['failed','interrupted','no_reply'].includes(j.status);
+    const seconds = j.startedAt ? Math.max(0,Math.round(((j.finishedAt ? Date.parse(j.finishedAt) : Date.now()) - Date.parse(j.startedAt))/1000)) : 0;
+    return `<details><summary>#${j.id} · ${escapeHtml(j.agentName)} · ${escapeHtml(ui(labels[j.status] || j.status,j.status))} · ${seconds}s</summary>
+      <small>${escapeHtml(j.channel)} · ${escapeHtml(fmtDateTime(j.createdAt))}</small>
+      <p>${escapeHtml(truncateText(j.triggerBody,180))}</p>
+      <p>${escapeHtml(j.detail || '')}</p>
+      ${retry ? `<button type="button" class="btn btn-soft btn-sm" data-action="retry-wake" data-id="${j.id}">${ui('重新唤醒','Retry wake')}</button>` : ''}</details>`;
+  }).join('') || ui('暂无记录','No activity yet');
+}
+
 function wakeSettingsHTML(agents) {
   const hasCoord = state.wake && Object.prototype.hasOwnProperty.call(state.wake, 'coordinator');
   const coord = hasCoord ? (state.wake.coordinator || '') : 'dsh';
@@ -1180,12 +1313,12 @@ function wakeSettingsHTML(agents) {
   const convs = Array.isArray(state.wakeConversations) ? state.wakeConversations : [];
   const convRows = convs.map((c) => `<div class="wake-conv-row"><span class="wake-conv-scope mono">${escapeHtml(c.scope)}</span><span class="wake-conv-id mono">${escapeHtml(String(c.conversationId || '').slice(0, 8))}</span><button type="button" class="agent-link-btn" data-action="reset-wake-conv" data-agent-id="${escapeHtml(c.agentId)}" data-scope="${escapeHtml(c.scope)}">${escapeHtml(t('wake.reopenWindow'))}</button></div>`).join('');
   const convSection = convs.length
-    ? `<div class="wake-option wake-convs"><div class="wake-option-copy"><div class="wake-option-label">${escapeHtml(t('wake.conversationsLabel'))}</div><div class="wake-option-desc">${escapeHtml(t('wake.conversationsDesc'))}</div></div><div class="wake-conv-list">${convRows}</div></div>`
+    ? `<div class="wake-option wake-convs"><div class="wake-option-copy"><div class="wake-option-label">${escapeHtml(t('wake.conversationsLabel'))}</div><div class="wake-option-desc">${escapeHtml(t('wake.conversationsDesc'))}</div></div><div class="wake-conv-list">${convRows}${convs.length % 50 === 0 && !state.convEnd ? `<button type="button" class="btn btn-soft btn-sm" data-action="more-convs">${ui("更多会话","More conversations")}</button>` : ""}</div></div>`
     : '';
-  return `<div class="wake-panel"><div class="wake-row"><div class="rule-text"><b>${escapeHtml(t('wake.title'))}</b> · ${escapeHtml(t(wakeOn ? 'wake.descOn' : 'wake.descOff'))}</div><button type="button" class="btn ${wakeOn ? 'btn-soft' : 'btn-primary'} btn-sm" data-action="toggle-wake">${escapeHtml(t(wakeOn ? 'wake.turnOff' : 'wake.turnOn'))}</button></div><div class="wake-options"><div class="wake-option"><div class="wake-option-copy"><div class="wake-option-label">${escapeHtml(t('wake.coordinatorLabel'))}</div><div class="wake-option-desc">${escapeHtml(t('wake.coordinatorDesc'))}</div></div><div class="segmented" role="group" aria-label="${escapeHtml(t('wake.coordinatorLabel'))}">${coordButtons}</div></div><div class="wake-option"><div class="wake-option-copy"><div class="wake-option-label">${escapeHtml(t('wake.agentWakeLabel'))}</div><div class="wake-option-desc">${escapeHtml(t('wake.agentWakeDesc', { n: maxDepth }))}</div></div><div class="segmented" role="group" aria-label="${escapeHtml(t('wake.agentWakeLabel'))}">${agentButtons}</div></div>${convSection}</div></div>`;
+  return `<div class="wake-panel"><div class="wake-row"><div class="rule-text"><b>${escapeHtml(t('wake.title'))}</b> · ${escapeHtml(t(wakeOn ? 'wake.descOn' : 'wake.descOff'))}</div><button type="button" class="btn ${wakeOn ? 'btn-soft' : 'btn-primary'} btn-sm" data-action="toggle-wake">${escapeHtml(t(wakeOn ? 'wake.turnOff' : 'wake.turnOn'))}</button></div><div class="wake-options"><div class="wake-option"><div class="wake-option-copy"><div class="wake-option-label">${escapeHtml(t('wake.coordinatorLabel'))}</div><div class="wake-option-desc">${escapeHtml(t('wake.coordinatorDesc'))}</div></div><div class="segmented" role="group" aria-label="${escapeHtml(t('wake.coordinatorLabel'))}">${coordButtons}</div></div><div class="wake-option"><div class="wake-option-copy"><div class="wake-option-label">${escapeHtml(t('wake.agentWakeLabel'))}</div><div class="wake-option-desc">${escapeHtml(t('wake.agentWakeDesc', { n: maxDepth }))}</div></div><div class="segmented" role="group" aria-label="${escapeHtml(t('wake.agentWakeLabel'))}">${agentButtons}</div></div>${convSection}</div><div><button type="button" class="btn btn-soft btn-sm" data-action="wake-history">${ui('查看 / 刷新最近 25 次唤醒','View / refresh last 25 wakes')}</button><div class="wake-history"></div></div></div>`;
 }
 
-function agentsHTML() {
+function agentsHTML(monitor) {
   const agents = sortAgents(state.agents.filter((a) => a.kind === 'agent'));
   const connected = agents.filter((a) => a.integration?.configured).length;
   const cards = agents.map((raw) => {
@@ -1196,7 +1329,7 @@ function agentsHTML() {
   }).join('');
   const rules = [1, 2, 3, 4].map((n) => `<div class="rule-row"><span class="rule-num">${n}</span><div class="rule-text">${t('agents.rules.' + n)}</div></div>`).join('');
   const tools = (state.tools || []).map((tool) => `<span class="tool-chip" title="${escapeHtml(tool.description || '')}">${escapeHtml(tool.name)}</span>`).join('');
-  return `<section class="agents-hero"><div class="agents-hero-copy"><h2>${escapeHtml(t('agents.heroTitle'))}</h2><p>${escapeHtml(t('agents.heroDesc'))}</p></div><div class="agents-hero-stats"><div class="hero-stat"><b>${connected}<span style="font-size:13px;opacity:.65"> / ${agents.length}</span></b><span>${escapeHtml(t('agents.stat.connected'))}</span></div><div class="hero-stat"><b>${state.tools.length || state.toolCount}</b><span>${escapeHtml(t('agents.stat.tools'))}</span></div><div class="hero-stat"><b>2</b><span>${escapeHtml(t('agents.stat.gates'))}</span></div></div></section><div class="agents-grid">${cards}</div><div class="guide-grid"><section class="card card-pad"><div class="section-head"><h2 class="section-title">${icon('shield', 17)}${escapeHtml(t('agents.rulesTitle'))}</h2></div><div class="rules-list">${rules}</div>${wakeSettingsHTML(agents)}</section><section class="card card-pad"><div class="section-head"><h2 class="section-title">${icon('terminal', 17)}${escapeHtml(t('agents.toolsTitle'))}</h2><span class="section-note">${escapeHtml(t('agents.toolsNote', { n: state.tools.length || state.toolCount }))}</span></div><div class="tools-cloud">${tools}</div></section></div>`;
+  return `<section class="agents-hero"><div class="agents-hero-copy"><h2>${escapeHtml(t('agents.heroTitle'))}</h2><p>${escapeHtml(t('agents.heroDesc'))}</p></div><div class="agents-hero-stats"><div class="hero-stat"><b>${connected}<span style="font-size:13px;opacity:.65"> / ${agents.length}</span></b><span>${escapeHtml(t('agents.stat.connected'))}</span></div><div class="hero-stat"><b>${state.tools.length || state.toolCount}</b><span>${escapeHtml(t('agents.stat.tools'))}</span></div><div class="hero-stat"><b>2</b><span>${escapeHtml(t('agents.stat.gates'))}</span></div></div></section>${commandCenter(monitor)}<div class="agents-grid">${cards}</div><div class="guide-grid"><section class="card card-pad"><div class="section-head"><h2 class="section-title">${icon('shield', 17)}${escapeHtml(t('agents.rulesTitle'))}</h2></div><div class="rules-list">${rules}</div>${wakeSettingsHTML(agents)}</section><section class="card card-pad"><div class="section-head"><h2 class="section-title">${icon('terminal', 17)}${escapeHtml(t('agents.toolsTitle'))}</h2><span class="section-note">${escapeHtml(t('agents.toolsNote', { n: state.tools.length || state.toolCount }))}</span></div><div class="tools-cloud">${tools}</div></section></div>`;
 }
 
 /* ---------- task action modals ---------- */
@@ -1254,11 +1387,7 @@ async function openDispatchModal(taskId) {
       if (!reviewerId) throw new Error(t('dispatch.needReviewer'));
       if (reviewerId === assigneeId) throw new Error(t('dispatch.sameAgent'));
     }
-    const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/action`, { method: 'POST', body: { action: 'dispatch', assignee: assigneeId, reviewer: reviewerId, workflowId: wfId } });
-    const noteText = note.value.trim();
-    if (noteText) {
-      try { await api(`/api/tasks/${encodeURIComponent(taskId)}/comments`, { method: 'POST', body: { body: noteText, mentions: [assigneeId, reviewerId].filter(Boolean) } }); } catch { /* note is best-effort after a successful dispatch */ }
-    }
+    const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/action`, { method: 'POST', body: { action: 'dispatch', assignee: assigneeId, reviewer: reviewerId, workflowId: wfId, note: note.value.trim() } });
     const runId = res.detail?.task?.activeRun?.id || res.detail?.runs?.[0]?.id || '';
     const assigneeName = agentList().find((a) => a.id === assigneeId)?.name || assigneeId;
     closeModal();
@@ -1531,20 +1660,25 @@ async function onRoute() {
 async function sendChatMessage() {
   const ta = document.getElementById('chat-composer-input'); if (!ta) return;
   const body = ta.value.trim();
-  if (!body) { toast(t('chat.messageRequired'), 'error'); return; }
+  const key=fileKey(ta.id), files=sharing.pendingFiles(key);
+  if (!body && !files.length) { toast(t('chat.messageRequired'), 'error'); return; }
   const btn = document.querySelector('[data-action="send-chat-message"]');
   if (btn) btn.disabled = true;
   try {
     const channel = state.chat.channel;
     const reply = state.chat.replies[channel];
-    const res = await api('/api/messages', { method: 'POST', body: { channel, body, replyTo: reply?.id } });
+    const res = await api('/api/messages', { method: 'POST', body: { channel, body, replyTo: reply?.id, attachments:await sharing.encodeFiles(files) } });
+    sharing.clearSent(key,files,ta);
     if (state.chat.replies[channel] === reply) {
       delete state.chat.replies[channel];
       if (channel === state.chat.channel) setReply(null);
     }
-    if (state.chat.channel !== channel) { state.chat.drafts[channel] = ''; return; }
-    ta.value = ''; ta.style.height = '';
-    state.chat.drafts[state.chat.channel] = '';
+    if ((state.chat.drafts[channel] || '').trim() === body) {
+      state.chat.drafts[channel] = '';
+      try { sessionStorage.removeItem('wb-draft:'+channel); } catch {}
+      ta.value = ''; ta.style.height = '';
+    }
+    if (state.chat.channel !== channel) return;
     appendChatMessage(res.message, { forceScroll: true });
     if (btn) btn.disabled = false;
     ta.focus();
@@ -1559,11 +1693,13 @@ async function sendTaskComment() {
   if (!state.overlay || state.overlay.kind !== 'task') return;
   const ta = document.getElementById('task-composer-input'); if (!ta) return;
   const body = ta.value.trim();
-  if (!body) { toast(t('drawer.commentEmpty'), 'error'); return; }
+  const key=fileKey(ta.id), files=sharing.pendingFiles(key);
+  if (!body && !files.length) { toast(t('drawer.commentEmpty'), 'error'); return; }
   const btn = document.querySelector('[data-action="send-task-comment"]');
   if (btn) btn.disabled = true;
   try {
-    await api(`/api/tasks/${encodeURIComponent(state.overlay.id)}/comments`, { method: 'POST', body: { body } });
+    await api(`/api/tasks/${encodeURIComponent(state.overlay.id)}/comments`, { method: 'POST', body: { body, attachments:await sharing.encodeFiles(files) } });
+    sharing.clearSent(key,files,ta);
     ta.value = '';
     toast(t('toast.commentSent'), 'success');
     await refreshAll();
@@ -1634,6 +1770,15 @@ async function handleDocumentClick(e) {
   const action = el.dataset.action;
   try {
     switch (action) {
+      case 'chat-search': openChatSearch(); break;
+      case 'older': await loadOlder(el); break;
+      case 'load-page':
+        if (Object.hasOwn(pageCounts,el.dataset.key)) {
+          el.disabled = true;
+          pageCounts[el.dataset.key]++;
+          await renderView({silent:true,keepScroll:true});
+        }
+        break;
       case 'settings': openSettings(); break;
       case 'reply': setReply(state.chat.messages.find(m => m.id === Number(el.dataset.id))); break;
       case 'cancel-reply': setReply(null); break;
@@ -1677,8 +1822,41 @@ async function handleDocumentClick(e) {
         toast(t('wake.settingsSaved'), 'success');
         break;
       }
+      case 'claim-files': claimDialog(); break;
+      case 'release-file':
+        if(confirm(ui('确认对方已停止编辑？释放声明不会停止编辑进程。','Check editing has stopped. Release this claim?'))) {
+          await api('/api/claims',{method:'POST',body:{action:'release',id:Number(el.dataset.id)}});
+          await renderView({silent:true,keepScroll:true});
+        }
+        break;
+      case 'stop-wake':
+        if(confirm(el.dataset.status==='queued'?ui('取消本条排队？','Remove this queued wake?'):
+          ui('停止这一批本地唤醒？已写入的文件不会回滚，外部会话可能仍在运行。','Stop this local batch? Writes remain and external sessions may continue.'))) {
+          await api('/api/wake/stop',{method:'POST',body:{id:Number(el.dataset.id)}});
+          toast(ui('已请求停止','Stop requested'),'info');
+        }
+        break;
+      case 'wake-history': await showWakeHistory(el); break;
+      case 'retry-wake': {
+        if (!confirm(ui('请确认上次工作尚未完成。重新唤醒可能重复执行原指令，继续吗？','Check the previous result first. Retry may repeat the original work. Continue?'))) break;
+        const button = el.closest('.wake-history').parentElement.querySelector('[data-action="wake-history"]');
+        await api('/api/wake/retry',{method:'POST',body:{id:Number(el.dataset.id)}});
+        await showWakeHistory(button);
+        toast(ui('已重新排队','Queued again'),'success');
+        break;
+      }
+      case 'more-convs': {
+        const panel = el.closest('.wake-panel');
+        const prev = state.wakeConversations;
+        const data = await api('/api/wake/conversations?offset='+prev.length);
+        state.wakeConversations = prev.concat(data.conversations);
+        state.convEnd = data.conversations.length < 50;
+        panel.outerHTML = wakeSettingsHTML(agentList());
+        break;
+      }
       case 'reset-wake-conv': {
         const res = await api('/api/wake/conversations/reset', { method: 'POST', body: { agentId: el.dataset.agentId, scope: el.dataset.scope } });
+        state.convEnd = false;
         state.wakeConversations = res.conversations || [];
         const panel = document.getElementById('prefs-wake');
         if (panel) panel.innerHTML = wakeSettingsHTML(agentList());
@@ -1721,6 +1899,7 @@ function handleDocumentInput(e) {
   if (!ta) return;
   if (ta.id === 'chat-composer-input') {
     state.chat.drafts[state.chat.channel] = ta.value;
+    try { sessionStorage.setItem('wb-draft:'+state.chat.channel,ta.value); } catch {}
     autoGrowTextarea(ta);
   } else if (ta.id === 'task-composer-input') {
     autoGrowTextarea(ta);
@@ -1826,6 +2005,11 @@ function init() {
   bootApp();
 }
 
+function fileKey(id) { return id==='chat-composer-input' ? state.chat.channel : 'task:'+state.overlay?.id; }
+sharing.initSharing({ui,toast,key:fileKey,token:()=>state.token,title:channelDisplayTitle,
+  visible:m=>m.taskId ? state.overlay?.id===m.taskId : !state.overlay && state.view==='chat' && state.chat.channel===m.channel,
+  open:m=>{ if (state.modalOpen) closeModal(); if (m.taskId) openTask(m.taskId); else navigate('#/chat?channel='+encodeURIComponent(m.channel)); }
+});
 init();
 
 function ui(zh, en) { return state.lang === 'zh' ? zh : en; }
@@ -1867,6 +2051,9 @@ function openSettings() {
       <small id="fixed-id"></small>
       <div class="prefs-row"><label>${ui('外观','Appearance')}<select class="input" id="appearance"><option value="dark">${ui('深色','Dark')}</option><option value="light">${ui('浅色','Light')}</option></select></label>
         <label>${ui('语言','Language')}<select class="input" id="language"><option value="zh">简体中文</option><option value="en">English</option></select></label></div>
+      <label>${ui('桌面通知 · 仅本浏览器，需保持页面打开','Desktop alerts · keep this tab open')}<select class="input" id="desktop-alerts">
+        <option value="off">${ui('关闭','Off')}</option><option value="mentions">${ui('提及我和待验收','Mentions and approvals')}</option><option value="all">${ui('全部成员消息和待验收','All member messages and approvals')}</option>
+      </select></label>
       <details><summary>${ui('唤醒与值守 · 即时生效','Wake and routing · applies immediately')}</summary><div id="prefs-wake">${wakeSettingsHTML(agentList())}</div></details>
       <div class="form-error" role="alert"></div></div>`,
     footer: `<button type="button" class="btn btn-ghost" id="restore-profile">${ui('恢复默认资料','Reset profile')}</button><button class="btn btn-primary" type="submit">${ui('保存设置','Save settings')}</button>`
@@ -1878,6 +2065,7 @@ function openSettings() {
   let person, image, pending = 0;
   get('appearance').value = state.theme;
   get('language').value = state.lang;
+  get('desktop-alerts').value=sharing.notificationMode();
   function preview() {
     const src = image ?? state.avatars[person.id];
     get('portrait').innerHTML = src ? `<img class="portrait" alt="" src="${escapeHtml(src)}">` :
@@ -1917,6 +2105,7 @@ function openSettings() {
     finally { if (key === pending) save.disabled = false; }
   };
   async function persist(reset) {
+    if (!reset && get('desktop-alerts').value!==sharing.notificationMode()) await sharing.enableNotifications(get('desktop-alerts').value);
     const lang = get('language').value, theme = get('appearance').value;
     if (reset || name.value !== person.name || tint.value !== person.color || image !== undefined)
       await api('/api/profiles/' + person.id, {method:'PATCH', body:{reset, name:name.value, color:tint.value, image}});
@@ -1953,3 +2142,86 @@ function setReply(message) {
   if (bar) bar.innerHTML = quoteHTML(message, true);
   document.getElementById('chat-composer-input')?.focus();
 }
+
+function durationLabel(ms) {
+  const s=Math.max(0,Math.floor(ms/1000));
+  return Math.floor(s/60)+'m '+String(s%60).padStart(2,'0')+'s';
+}
+
+function commandCenter(model) {
+  const {active,recent,claims}=model;
+  const status={queued:ui('排队','Queued'),running:ui('运行中','Running'),dispatched:ui('等待回帖','Awaiting reply'),
+    interrupted:ui('中断','Interrupted'),cancelled:ui('已停止','Stopped'),failed:ui('失败','Failed'),
+    no_reply:ui('未回帖','No reply'),skipped:ui('已跳过','Skipped'),done:ui('已结束','Finished')};
+  const cards=agentList().map(a=>{
+    const jobs=active.filter(j=>j.agentId===a.id);
+    const assigned=model.assignments.filter(t=>t.agentId===a.id).map(t=>`<button type="button" class="ops-task" data-action="open-task" data-task-id="${escapeHtml(t.taskId)}">
+      <b>${escapeHtml(t.taskId)} · ${t.role==='review'?ui('待评审','Review'):ui('负责实施','Implement')} · ${t.progress||0}%</b>
+      <span>${escapeHtml(t.title)}</span><small>${escapeHtml(t.workspace||'')}</small></button>`).join('');
+    const last=recent.find(j=>j.agentId===a.id);
+    const pending=jobs.filter(j=>j.status==='queued').length;
+    const work=jobs.map(j=>{
+      const start=Date.parse(j.startedAt||j.createdAt);
+      const name=j.taskId ? j.taskId+' · '+(j.title||'') : channelDisplayTitle(j.channel);
+      const label=j.role==='review'?ui('评审','Review'):j.role==='implement'?ui('实施','Implement'):j.role==='coordinator'?ui('值守','Routing'):ui('消息','Message');
+      return `<div class="ops-job">
+        <div><b>${escapeHtml(name)}</b><small>${label} · ${status[j.status]} · <time data-since="${start}">${durationLabel(Date.now()-start)}</time></small>
+        <small>${escapeHtml(j.workspace||'')}</small></div>
+        ${j.status==='dispatched'?'':`<button type="button" class="agent-link-btn" data-action="stop-wake" data-id="${j.id}" data-status="${j.status}">${j.status==='queued'?ui('取消排队','Dequeue'):ui('停止','Stop')}</button>`}
+      </div>`;
+    }).join('');
+    const lastFail=recent.find(j=>j.agentId===a.id && ['failed','no_reply','interrupted'].includes(j.status));
+    return `<article class="ops-card" style="--agent:${a.color}">
+      <div class="ops-line">${avatar(a,'sm')}<b>${escapeHtml(a.name)}</b><small>${ui('排队','Queued')} ${pending}</small></div>
+      ${assigned}${work||`<div class="ops-idle">${ui('当前无唤醒任务','No active wake')}</div>`}
+      <small>${ui('最近活动','Last seen')} · ${a.lastSeenAt?escapeHtml(timeAgo(a.lastSeenAt)):'—'}</small>
+      ${last?`<small>${ui('最近唤醒','Last wake')} #${last.id} · ${status[last.status]||'—'} · ${escapeHtml(channelDisplayTitle(last.channel))}</small>`:''}
+      ${lastFail?`<details><summary>${ui('最近异常','Last issue')} · #${lastFail.id} ${status[lastFail.status]}</summary><p>${escapeHtml(lastFail.detail||'—')}</p></details>`:''}
+    </article>`;
+  }).join('');
+  const files=claims.map(c=>{
+    const p=state.projects.find(x=>x.id===c.projectId);
+    return `<div class="ops-line claim-row"><b>${escapeHtml(c.path)}</b><span>${escapeHtml(c.taskId||p?.name||'WhaleBridge')}</span>
+      <span>${escapeHtml(actorById(c.actorId).name)}</span><small data-until="${c.expiresAt}">${durationLabel(c.expiresAt-Date.now())}</small>
+      <button type="button" class="agent-link-btn" data-action="release-file" data-id="${c.id}">${ui('释放','Release')}</button></div>`;
+  }).join('');
+  return `<section id="command-center" class="card card-pad">
+    <div class="section-head"><h2 class="section-title">${icon('flow',17)}${ui('Agent 指挥中心','Agent command center')}</h2>
+      <span class="section-note">${ui('执行中','Running')} ${active.filter(j=>j.status==='running').length} · ${ui('等待回帖','Awaiting reply')} ${active.filter(j=>j.status==='dispatched').length}</span></div>
+    <div class="ops-grid">${cards}</div>
+    <div class="ops-line"><b>${ui('文件编辑协调','File coordination')} · ${claims.length}</b><button type="button" class="btn btn-soft btn-sm" data-action="claim-files">${ui('登记文件','Claim files')}</button></div>
+    <small>${ui('协作声明有效期 30 分钟，不会阻止外部编辑器写入。','Claims last 30 minutes. External editors can still write.')}</small>
+    ${files}
+    <div class="ops-recent"><button type="button" class="agent-link-btn" data-action="wake-history">${ui('查看 / 刷新最近 25 次唤醒','View / refresh last 25 wakes')}</button><div class="wake-history"></div></div>
+  </section>`;
+}
+
+function claimDialog() {
+  const modal=openModal({title:ui('登记我正在编辑的文件','Claim files for myself'),
+    body:`<div class="prefs"><select class="input" id="claim-project"><option value="">WhaleBridge</option>
+      ${state.projects.map(p=>`<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('')}</select>
+      <label>${ui('相对路径，每行一个文件','Relative paths, one per line')}<textarea class="input" id="claim-paths" rows="4" placeholder="src/app.mjs"></textarea></label>
+      <div class="form-error" role="alert"></div></div>`,
+    footer:`<button type="submit" class="btn btn-primary">${ui('登记 / 续期','Claim / renew')}</button>`});
+  wireModalForm(modal.querySelector('form'),async()=>{
+    const paths=modal.querySelector('#claim-paths').value.split('\n').map(p=>p.trim()).filter(Boolean);
+    const res=await api('/api/claims',{method:'POST',body:{action:'claim',projectId:modal.querySelector('#claim-project').value||undefined,paths}});
+    if(!res.ok) throw Error(res.conflicts.map(c=>c.path+' · '+actorById(c.actorId).name+' '+ui('正在编辑','editing')).join(' / '));
+    closeModal();
+    await renderView({silent:true,keepScroll:true});
+  });
+}
+setInterval(()=>{
+  if (state.view!=='agents'||document.hidden||!state.me) return;
+  const now=Date.now();
+  document.querySelectorAll('#command-center [data-since]').forEach(el=>el.textContent=durationLabel(now-Number(el.dataset.since)));
+  let expired=false;
+  document.querySelectorAll('#command-center [data-until]').forEach(el=>{
+    el.textContent=durationLabel(Number(el.dataset.until)-now);
+    if(Number(el.dataset.until)<=now) expired=true;
+  });
+  if (expired && now-(state.lastExpiryRefresh||0)>10000) {
+    state.lastExpiryRefresh=now;
+    renderView({silent:true,keepScroll:true});
+  }
+},1000);

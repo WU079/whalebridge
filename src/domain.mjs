@@ -1,14 +1,10 @@
+import { attachmentStore, decodeFiles } from './attachments.mjs';
+import {createClaims} from './claims.mjs';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
-export class HubError extends Error {
-  constructor(message, status = 400, code = 'bad_request') {
-    super(message);
-    this.name = 'HubError';
-    this.status = status;
-    this.code = code;
-  }
-}
+import { HubError } from './errors.mjs';
+export { HubError };
 
 export const TASK_STATUSES = ['backlog', 'ready', 'in_progress', 'review', 'done'];
 export const TASK_STATUS_LABELS = {
@@ -74,9 +70,39 @@ function dateOnly(value) {
 }
 
 export function createDomain(db, { projectRoot = null, onMention = null } = {}) {
+  const attachments = attachmentStore(db);
   const emitter = new EventEmitter();
   emitter.setMaxListeners(100);
-  const emit = (event) => emitter.emit('change', event);
+  let pendingEvents = null;
+  const emit = event => pendingEvents ? pendingEvents.push(event) : emitter.emit('change', event);
+  const claims=createClaims(db,projectRoot,emit);
+  let workflowHook = null;
+
+  // Publish transitions only after the task, run, messages and wake job commit together.
+  function transition(fn) {
+    return (...args) => {
+      db.exec('BEGIN IMMEDIATE');
+      const events = [];
+      pendingEvents = events;
+      let result;
+      try {
+        result = fn(...args);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      } finally {
+        pendingEvents = null;
+      }
+      for (const event of events) emit(event);
+      return result;
+    };
+  }
+
+  function handoffStep(actor, runId, message) {
+    const step = findInProgressStep(runId);
+    if (step?.kind === 'agent') workflowHook?.(actor, message, step);
+  }
   let mentionHook = typeof onMention === 'function' ? onMention : null;
 
   // ---------- lookups / serializers ----------
@@ -189,7 +215,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     const a = actorRow(row.author_id);
     const quote = row.reply_to && db.prepare('SELECT id, author_id AS authorId, substr(body,1,180) AS body FROM messages WHERE id=? AND channel=?').get(row.reply_to, row.channel);
     return {
-      id: row.id, channel: row.channel, authorId: row.author_id, author: actorOut(a), replyTo: quote || null,
+      id: row.id, channel: row.channel, authorId: row.author_id, author: actorOut(a), attachments:attachments.list(row.id), replyTo: quote || null,
       kind: row.kind, body: row.body, mentions: parseJson(row.mentions, []),
       taskId: row.task_id || null, createdAt: row.created_at,
     };
@@ -259,12 +285,13 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return [...ids];
   }
 
-  function insertMessage({ channel, authorId, kind = 'message', body, mentions = [], taskId = null, replyTo = null }) {
+  function insertMessage({ channel, authorId, kind = 'message', body, mentions = [], taskId = null, replyTo = null, files = [] }) {
     const createdAt = iso();
     const info = db.prepare(`
       INSERT INTO messages (channel, author_id, kind, body, mentions, task_id, created_at, reply_to)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(channel, authorId, kind, body, JSON.stringify(mentions), taskId, createdAt, replyTo);
+    attachments.save(info.lastInsertRowid,files);
     const out = messageOut(db.prepare('SELECT * FROM messages WHERE id = ?').get(info.lastInsertRowid));
     emit({ type: 'message.created', channel, message: out });
     return out;
@@ -274,7 +301,10 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return insertMessage({ channel, authorId: 'system', kind: 'system', body, mentions, taskId });
   }
 
-  function postMessage(actor, { channel, body, mentions, replyTo = null } = {}) {
+  const postMessage = transition(postMessageImpl);
+  function postMessageImpl(actor, { channel, body, mentions, replyTo = null, attachments:items } = {}) {
+    const files = decodeFiles(items);
+    if (files.length && !body?.trim?.()) body = '📎 附件 × ' + files.length;
     if (!actor || actor.kind === 'system') throw new HubError('需要成员身份才能发言。', 401, 'unauthorized');
     const info = parseChannel(channel);
     const clean = text(body, '消息正文', { max: 8000, required: true });
@@ -282,7 +312,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     if (replyTo !== null && (!Number.isSafeInteger(replyTo) || !db.prepare("SELECT 1 FROM messages WHERE id=? AND channel=? AND kind='message'").get(replyTo, info.channel))) {
       throw new HubError('只能引用当前频道的有效消息', 400, 'validation_error');
     }
-    const msg = insertMessage({ replyTo, channel: info.channel, authorId: actor.id, body: clean, mentions: mentionIds, taskId: info.taskId });
+    const msg = insertMessage({ files, replyTo, channel: info.channel, authorId: actor.id, body: clean, mentions: mentionIds, taskId: info.taskId });
     if (info.taskId) {
       db.prepare('UPDATE tasks SET updated_at = ? WHERE id = ?').run(iso(), info.taskId);
       emit({ type: 'task.updated', taskId: info.taskId, projectId: info.projectId });
@@ -316,6 +346,13 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return { channel: info.channel, kind: info.kind, title: info.title, messages: rows.map(messageOut) };
   }
 
+  function searchMessages(query, beforeId) {
+    const q = text(query,'搜索词',{max:120,required:true});
+    const rows = db.prepare(`SELECT * FROM messages WHERE id < ? AND instr(lower(body),lower(?)) > 0
+      ORDER BY id DESC LIMIT 31`).all(pageOffset(beforeId) || Number.MAX_SAFE_INTEGER,q);
+    return {messages:rows.slice(0,30).map(messageOut), hasMore:rows.length>30};
+  }
+
   function listChannels() {
     const projects = db.prepare('SELECT * FROM projects ORDER BY created_at ASC').all();
     const rows = [{ channel: 'lobby', title: '协作大厅', description: '所有人和 Agent 都在这里。@到谁，谁就会在自己的收件箱里看到。', kind: 'lobby', color: '#59d6e6', projectId: null }];
@@ -325,7 +362,8 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return rows.map((c) => {
       const last = db.prepare('SELECT * FROM messages WHERE channel = ? ORDER BY id DESC LIMIT 1').get(c.channel);
       const count = db.prepare('SELECT COUNT(*) AS c FROM messages WHERE channel = ?').get(c.channel).c;
-      return { ...c, messageCount: count, lastMessage: last ? messageOut(last) : null, updatedAt: last?.created_at || null };
+      const lastAgentId = db.prepare("SELECT max(id) AS n FROM messages WHERE channel=? AND kind='message' AND author_id!='human'").get(c.channel).n || 0;
+      return { ...c, lastAgentId, messageCount: count, lastMessage: last ? messageOut(last) : null, updatedAt: last?.created_at || null };
     });
   }
 
@@ -425,10 +463,15 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return { clause: where.length ? 'WHERE ' + where.join(' AND ') : '', params };
   }
 
+  function pageOffset(value) {
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n > 0 ? n : 0;
+  }
+
   function listTasks(actor, filters = {}) {
     const { clause, params } = taskFilters(actor, filters);
     const limit = Math.min(Math.max(Number(filters.limit) || 200, 1), 500);
-    const rows = db.prepare(`SELECT * FROM tasks ${clause} ORDER BY seq ASC LIMIT ?`).all(...params, limit);
+    const rows = db.prepare(`SELECT * FROM tasks ${clause} ORDER BY seq ASC, id ASC LIMIT ? OFFSET ?`).all(...params, limit, pageOffset(filters.offset));
     return rows.map(taskOut);
   }
 
@@ -579,7 +622,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     if (filters.projectId) { where.push('project_id = ?'); params.push(filters.projectId); }
     if (filters.status) { where.push('status = ?'); params.push(filters.status); }
     const limit = Math.min(Math.max(Number(filters.limit) || 100, 1), 300);
-    const rows = db.prepare(`${runSelect} ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC LIMIT ?`).all(...params, limit);
+    const rows = db.prepare(`${runSelect} ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`).all(...params, limit, pageOffset(filters.offset));
     return rows.map((r) => runOut(r));
   }
 
@@ -589,7 +632,8 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return runOut(row);
   }
 
-  function dispatchTask(actor, id, input = {}) {
+  const dispatchTask = transition(dispatchTaskImpl);
+  function dispatchTaskImpl(actor, id, input = {}) {
     requireHuman(actor);
     const row = taskRow(id);
     if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
@@ -626,7 +670,11 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     `).run(assignee, reviewer, runId, now, now, id);
     const aName = actorRow(assignee).name;
     const rName = reviewer ? actorRow(reviewer).name : null;
-    systemMessage(`task:${id}`, `用户派活了 · 运行 ${runId} 开始：${wf.name}。执行 @${aName}${needsReview ? ` → 评审 @${rName}` : ''} → 验收 @用户。`, { taskId: id, mentions: needsReview ? [assignee, reviewer] : [assignee] });
+    const dispatchMessage = systemMessage(`task:${id}`, `用户派活了 · 运行 ${runId} 开始：${wf.name}。执行 @${aName}${needsReview ? ` → 评审 @${rName}` : ''} → 验收 @用户。`, { taskId: id, mentions: needsReview ? [assignee, reviewer] : [assignee] });
+    const note = text(input.note, 'note', {max:8000, fallback:''});
+    const trigger = note ? insertMessage({ channel:dispatchMessage.channel, authorId:actor.id,
+      body:note, mentions:[assignee], taskId:id }) : dispatchMessage;
+    handoffStep(actor, runId, trigger);
     addActivity('run.dispatched', { actorId: actor.id, projectId: row.project_id, taskId: id, runId, summary: `用户派活给 ${aName}：${truncate(row.title, 30)}` });
     emit({ type: 'task.updated', taskId: id, projectId: row.project_id });
     emit({ type: 'run.created', runId, taskId: id });
@@ -656,7 +704,8 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return info.lastInsertRowid;
   }
 
-  function submitForReview(actor, id, input = {}) {
+  const submitForReview = transition(submitForReviewImpl);
+  function submitForReviewImpl(actor, id, input = {}) {
     requireAgent(actor);
     const row = taskRow(id);
     if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
@@ -691,10 +740,12 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     const body = handoff ? `${summary}\n\n**交接说明**\n${handoff}` : summary;
     insertMessage({ channel: `task:${id}`, authorId: actor.id, body, mentions: reviewer ? [reviewer] : [], taskId: id });
     if (nextReview) {
-      systemMessage(`task:${id}`, `@${actorRow(actor.id).name} 已提交评审，请 @${actorRow(reviewer).name} 给出结论：通过，或者指出要改的地方。`, { taskId: id, mentions: [actor.id, reviewer] });
+      const reviewMessage = systemMessage(`task:${id}`, `@${actorRow(actor.id).name} 已提交评审，请 @${actorRow(reviewer).name} 给出结论：通过，或者指出要改的地方。`, { taskId: id, mentions: [actor.id, reviewer] });
+      handoffStep(actor, run.id, reviewMessage);
     } else {
       systemMessage(`task:${id}`, `实施完成，等 @用户 做最后验收。`, { taskId: id, mentions: ['human'] });
     }
+    claims.releaseTask(id,actor.id);
     addActivity('run.submitted', { actorId: actor.id, projectId: row.project_id, taskId: id, runId: run.id, summary: `${actor.name} 提交了「${truncate(row.title, 30)}」${nextReview ? '等待同行评审' : '等待用户验收'}` });
     emit({ type: 'task.updated', taskId: id, projectId: row.project_id });
     emit({ type: 'run.updated', runId: run.id, taskId: id });
@@ -716,7 +767,8 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return rounds + 1;
   }
 
-  function submitReview(actor, id, input = {}) {
+  const submitReview = transition(submitReviewImpl);
+  function submitReviewImpl(actor, id, input = {}) {
     requireAgent(actor);
     const row = taskRow(id);
     if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
@@ -737,12 +789,15 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
       db.prepare(`UPDATE runs SET status = 'awaiting_human', updated_at = ? WHERE id = ?`).run(now, run.id);
       db.prepare('UPDATE tasks SET progress = ?, updated_at = ? WHERE id = ?').run(88, now, id);
       systemMessage(`task:${id}`, `同行评审通过。@用户，这份交付等你做最后验收。`, { taskId: id, mentions: ['human'] });
+      claims.releaseTask(id,actor.id);
       addActivity('run.review_passed', { actorId: actor.id, projectId: row.project_id, taskId: id, runId: run.id, summary: `${actor.name} 评审通过「${truncate(row.title, 30)}」，等用户验收` });
     } else {
       const round = addReworkSteps(run, row);
       db.prepare(`UPDATE runs SET status = 'running', updated_at = ? WHERE id = ?`).run(now, run.id);
       db.prepare('UPDATE tasks SET status = ?, progress = ?, updated_at = ? WHERE id = ?').run('in_progress', 55, now, id);
-      systemMessage(`task:${id}`, `评审要求修改：退回给 @${actorRow(row.assignee).name}，改完后再请 @${actorRow(actor.id).name} 看一轮。`, { taskId: id, mentions: [row.assignee, actor.id] });
+      const changesMessage = systemMessage(`task:${id}`, `评审要求修改：退回给 @${actorRow(row.assignee).name}，改完后再请 @${actorRow(actor.id).name} 看一轮。`, { taskId: id, mentions: [row.assignee, actor.id] });
+      handoffStep(actor, run.id, changesMessage);
+      claims.releaseTask(id,actor.id);
       addActivity('run.changes_requested', { actorId: actor.id, projectId: row.project_id, taskId: id, runId: run.id, summary: `${actor.name} 对「${truncate(row.title, 30)}」提出修改意见（第 ${round} 轮）` });
     }
     emit({ type: 'task.updated', taskId: id, projectId: row.project_id });
@@ -750,7 +805,8 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return getTaskDetail(actor, id);
   }
 
-  function approveTask(actor, id, input = {}) {
+  const approveTask = transition(approveTaskImpl);
+  function approveTaskImpl(actor, id, input = {}) {
     requireHuman(actor);
     const row = taskRow(id);
     if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
@@ -771,7 +827,8 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return getTaskDetail(actor, id);
   }
 
-  function requestChangesHuman(actor, id, input = {}) {
+  const requestChangesHuman = transition(requestChangesHumanImpl);
+  function requestChangesHumanImpl(actor, id, input = {}) {
     requireHuman(actor);
     const row = taskRow(id);
     if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
@@ -785,14 +842,16 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     db.prepare(`UPDATE runs SET status = 'running', updated_at = ? WHERE id = ?`).run(now, run.id);
     db.prepare(`UPDATE tasks SET status = 'in_progress', progress = 55, completed_at = NULL, updated_at = ? WHERE id = ?`).run(now, id);
     insertMessage({ channel: `task:${id}`, authorId: actor.id, body: `打回修改。\n\n${note}`, mentions: row.assignee ? [row.assignee] : [], taskId: id });
-    systemMessage(`task:${id}`, `用户打回了这次交付，@${actorRow(row.assignee).name} 请按意见修改后再提交。`, { taskId: id, mentions: [row.assignee] });
+    const reworkMessage = systemMessage(`task:${id}`, `用户打回了这次交付，@${actorRow(row.assignee).name} 请按意见修改后再提交。`, { taskId: id, mentions: [row.assignee] });
+    handoffStep(actor, run.id, reworkMessage);
     addActivity('run.human_changes', { actorId: actor.id, projectId: row.project_id, taskId: id, runId: run.id, summary: `用户打回修改：${truncate(row.title, 30)}（第 ${round} 轮）` });
     emit({ type: 'task.updated', taskId: id, projectId: row.project_id });
     emit({ type: 'run.updated', runId: run.id, taskId: id });
     return getTaskDetail(actor, id);
   }
 
-  function cancelRun(actor, id, input = {}) {
+  const cancelRun = transition(cancelRunImpl);
+  function cancelRunImpl(actor, id, input = {}) {
     requireHuman(actor);
     const row = taskRow(id);
     if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
@@ -805,6 +864,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     db.prepare(`UPDATE runs SET status = 'cancelled', finished_at = ?, updated_at = ? WHERE id = ?`).run(now, now, run.id);
     db.prepare(`UPDATE tasks SET status = 'ready', progress = 0, active_run_id = NULL, completed_at = NULL, updated_at = ? WHERE id = ?`).run(now, id);
     systemMessage(`task:${id}`, `用户撤回了这轮派活${note ? `：${note}` : '。'}任务回到「可开工」，随时可以重新派。`, { taskId: id });
+    claims.releaseTask(id);
     addActivity('run.cancelled', { actorId: actor.id, projectId: row.project_id, taskId: id, runId: run.id, summary: `用户撤回了「${truncate(row.title, 30)}」的运行` });
     emit({ type: 'task.updated', taskId: id, projectId: row.project_id });
     emit({ type: 'run.updated', runId: run.id, taskId: id });
@@ -862,10 +922,9 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
   // ---------- inbox / overview ----------
 
   function unreadMentionsFor(actorRowFresh, limit = 20) {
-    const since = actorRowFresh.last_seen_at || '1970-01-01T00:00:00.000Z';
     const rows = db.prepare(`
-      SELECT * FROM messages WHERE mentions LIKE ? AND author_id != ? AND created_at > ? ORDER BY id DESC LIMIT ?
-    `).all(`%"${actorRowFresh.id}"%`, actorRowFresh.id, since, limit).reverse();
+      SELECT * FROM messages WHERE id > ? AND mentions LIKE ? AND author_id != ? ORDER BY id ASC LIMIT ?
+    `).all(actorRowFresh.inbox_cursor, '%"' + actorRowFresh.id + '"%', actorRowFresh.id, limit);
     return rows.map((r) => {
       let channelTitle = r.channel === 'lobby' ? '协作大厅' : r.channel;
       if (r.channel.startsWith('task:')) channelTitle = '任务 ' + r.channel.slice(5);
@@ -896,15 +955,17 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
       const step = db.prepare(`SELECT * FROM run_steps WHERE run_id = ? AND key = 'review' AND status = 'in_progress' AND assignee = ? ORDER BY position DESC LIMIT 1`).get(tr.active_run_id, actor.id);
       if (step) reviews.push(taskOut(tr));
     }
-    const mentions = unreadMentionsFor(fresh, lim);
+    const mentions = unreadMentionsFor(fresh, lim + 1);
+    const hasMore = mentions.length > lim;
+    if (hasMore) mentions.pop();
     const lobby = db.prepare(`SELECT * FROM (SELECT * FROM messages WHERE channel = 'lobby' ORDER BY id DESC LIMIT 6) ORDER BY id ASC`).all().map(messageOut);
     return {
       me: actorOut(actorRow(actor.id)),
       summary: { assigned: mine.length, waitingForMyReview: reviews.length, newMentions: mentions.length },
       tasks: mine.map((t) => ({ ...compactTask(t), acceptance: truncate(t.acceptance, 600), activeRunId: t.activeRunId })),
       reviews: reviews.map((t) => ({ ...compactTask(t), acceptance: truncate(t.acceptance, 600), activeRunId: t.activeRunId })),
-      mentions, recentLobby: lobby,
-      hint: '任务详情用 get_task；提交实施用 submit_for_review；评审结论用 submit_review；发消息用 post_message。',
+      mentions, hasMore, recentLobby: lobby,
+      hint: (hasMore ? '还有未读提及，继续调用 get_inbox。' : '') + '任务详情用 get_task；提交实施用 submit_for_review；评审结论用 submit_review；发消息用 post_message。',
     };
   }
 
@@ -913,23 +974,29 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return db.prepare('SELECT * FROM activities ORDER BY id DESC LIMIT ?').all(lim).map(activityOut);
   }
 
-  function getOverview() {
-    const tasks = db.prepare('SELECT * FROM tasks ORDER BY seq ASC').all().map(taskOut);
-    const counts = Object.fromEntries(TASK_STATUSES.map((s) => [s, 0]));
-    for (const t of tasks) counts[t.status] = (counts[t.status] || 0) + 1;
-    const awaitingHuman = tasks.filter((t) => t.status === 'review' && t.activeRun?.status === 'awaiting_human');
-    const inReview = tasks.filter((t) => t.status === 'review');
-    const inProgress = tasks.filter((t) => t.status === 'in_progress');
-    const projects = listProjects();
-    const agents = listAgents().filter((a) => a.kind === 'agent');
-    const since = new Date(Date.now() - 86400000).toISOString();
+  function dashboardSummary(agents) {
+    const counts = Object.fromEntries(TASK_STATUSES.map(s => [s,0]));
+    for (const row of db.prepare('SELECT status, count(*) AS n FROM tasks GROUP BY status').all()) counts[row.status] = row.n;
+    const total = Object.values(counts).reduce((n,k) => n+k,0);
+    const awaitingHuman = db.prepare(`SELECT count(*) AS n FROM tasks t JOIN runs r ON t.active_run_id=r.id
+      WHERE t.status='review' AND r.status='awaiting_human'`).get().n;
+    const since = new Date(Date.now()-86400000).toISOString();
     const messages24h = db.prepare('SELECT COUNT(*) AS c FROM messages WHERE created_at >= ?').get(since).c;
     return {
-      generatedAt: iso(),
-      counts: { ...counts, total: tasks.length, awaitingHuman: awaitingHuman.length, inProgress: inProgress.length, inReview: inReview.length },
-      projects, agents, awaitingHuman, inProgress, recentActivity: listActivities(14),
-      stats: { agentsConnected: agents.filter((a) => a.integration?.configured).length, agentsTotal: agents.length, messages24h },
+      counts: {...counts, total, awaitingHuman, inProgress:counts.in_progress, inReview:counts.review},
+      stats: { agentsConnected:agents.filter(a => a.kind==='agent' && a.integration?.configured).length,
+        agentsTotal:agents.filter(a => a.kind==='agent').length, messages24h }
     };
+  }
+
+  function getOverview() {
+    const agents = listAgents().filter(a => a.kind === 'agent');
+    const select = sql => db.prepare(sql).all().map(taskOut);
+    const inProgress = select("SELECT * FROM tasks WHERE status='in_progress' ORDER BY seq");
+    const awaitingHuman = select(`SELECT t.* FROM tasks t JOIN runs r ON t.active_run_id=r.id
+      WHERE t.status='review' AND r.status='awaiting_human' ORDER BY t.seq`);
+    return { generatedAt:iso(), ...dashboardSummary(agents), projects:listProjects(), agents,
+      awaitingHuman, inProgress, recentActivity:listActivities(14) };
   }
 
   // ---------- MCP tool layer ----------
@@ -982,8 +1049,10 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
       const channel = text(args.channel, 'channel', { max: 100, required: true });
       return listMessages(channel, { limit: args.limit ?? 30, afterId: args.afterId ?? 0 });
     },
+    file_claims(actor,args) { requireAgent(actor); return claims.manage(actor,args); },
+    read_attachment(actor,args) { return attachments.readTool(args); },
     post_message(actor, args = {}) {
-      const msg = postMessage(actor, { channel: text(args.channel, 'channel', { max: 100, required: true }), body: text(args.body, 'body', { max: 8000, required: true }), mentions: args.mentions, replyTo: args.replyTo });
+      const msg = postMessage(actor, { channel: text(args.channel, 'channel', { max: 100, required: true }), body: text(args.body, 'body', { max: 8000, required: true }), attachments: args.attachments, mentions: args.mentions, replyTo: args.replyTo });
       return { ok: true, message: msg };
     },
     create_task(actor, args = {}) {
@@ -1050,9 +1119,11 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     if (!Object.prototype.hasOwnProperty.call(toolHandlers, name)) throw new HubError(`没有这个工具：${name}`, 400, 'unknown_tool');
     if (args === null || typeof args !== 'object' || Array.isArray(args)) throw new HubError('工具参数需要是 JSON 对象。', 400, 'validation_error');
     if (name === 'get_inbox') {
-      // get_inbox needs the previous last_seen to compute unread mentions; mark after.
+      // Presence updates must never consume unread messages.
       const result = toolHandlers[name](actor, args);
-      if (actor.kind === 'agent') markSeen(actor);
+      const cursor = result.mentions.at(-1)?.id;
+      if (cursor) db.prepare('UPDATE agents SET inbox_cursor=max(inbox_cursor, ?) WHERE id=?').run(cursor, actor.id);
+      markSeen(actor);
       return result;
     }
     if (actor.kind === 'agent') markSeen(actor);
@@ -1069,6 +1140,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
   return {
     db, emitter, on: emitter.on.bind(emitter), emit,
     actorRow, actorOut, resolveActorRef, listAgents, markSeen, setIntegration,
+    setWorkflowHook(fn) { workflowHook = fn; },
     setOnMention(fn) { mentionHook = typeof fn === 'function' ? fn : null; },
     setOnHumanMention(fn) { mentionHook = typeof fn === 'function' ? fn : null; },
     systemMessageTo, addActivity,
@@ -1076,7 +1148,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     listTasks, getTaskDetail, createTask, updateTask, setTaskStatus,
     dispatchTask, submitForReview, submitReview, approveTask, requestChangesHuman, cancelRun,
     listWorkflows, getWorkflow, listRuns, getRun,
-    parseChannel, postMessage, listMessages, listChannels, listActivities,
-    getOverview, getInbox, callTool, toolNames,
+    parseChannel, postMessage, listMessages, searchMessages, listChannels, listActivities,
+    claims, attachments, dashboardSummary, getOverview, getInbox, callTool, toolNames,
   };
 }

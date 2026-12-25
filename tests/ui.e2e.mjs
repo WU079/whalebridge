@@ -96,9 +96,14 @@ try {
   await shot('e2e-02-drawer-ready.png');
 
   await page.click('#task-composer-input');
+  await page.setInputFiles('[data-pick="task-composer-input"]',{name:'说明.txt',mimeType:'text/plain',buffer:Buffer.from('shared notes')});
   await page.fill('#task-composer-input', '请开始工作，注意保留每一步的证据。');
   await page.keyboard.press('Enter');
   await waitText('#task-thread', '请开始工作，注意保留每一步的证据。');
+  await waitText('#task-thread .shared-file','说明.txt');
+  const download=page.waitForEvent('download');
+  await page.click('#task-thread .shared-file');
+  ok(fs.readFileSync(await (await download).path(),'utf8')==='shared notes','task attachment downloads correctly');
   ok(await page.locator('#task-thread .thread-msg.human').count() > 0, 'human comment appears in task room');
 
   await page.click('[data-task-action="dispatch"]');
@@ -228,9 +233,12 @@ try {
   await page.click('[data-nav="chat"]');
   await page.waitForSelector('#chat-composer-input');
   ok((await page.locator('.channel-item').count()) >= 3, 'town hall + project channels are listed');
+  await page.setInputFiles('[data-pick="chat-composer-input"]',path.join(shots,'e2e-01-overview-start.png'));
   await page.fill('#chat-composer-input', '大家好，这里是鲸桥的第一次对话。');
   await page.keyboard.press('Enter');
   await waitText('#chat-messages', '大家好，这里是鲸桥的第一次对话。');
+  await page.waitForFunction(()=>document.querySelector('#chat-messages .shared-file img')?.naturalWidth>0);
+  ok(true,'chat image preview decoded');
   ok(true, 'human chat message appears');
   await page.click('.settings-button:visible');
   await page.fill('#nickname', '海星');
@@ -309,8 +317,19 @@ try {
   console.log('\n[9] Agents page & setup guide');
   await page.click('[data-nav="agents"]');
   await page.waitForSelector('.agent-card');
+  await page.waitForSelector('#command-center');
+  ok(await page.locator('.ops-card').count()===3,'command center shows three agents');
+  await page.click('[data-action="claim-files"]');
+  await page.fill('#claim-paths','src/app.mjs');
+  await page.click('#modal-form [type="submit"]');
+  await waitText('.claim-row','src/app.mjs');
+  await shot('e2e-command-center.png');
+  page.once('dialog', d=>d.accept());
+  await page.click('[data-action="release-file"]');
+  await page.waitForSelector('.claim-row',{state:'detached'});
+  ok(true,'operator can claim and release a file');
   ok((await page.locator('.agent-card').count()) === 3, 'three agent cards');
-  ok((await page.locator('.tool-chip').count()) === 15, '15 MCP tools listed');
+  ok((await page.locator('.tool-chip').count()) === 17, '17 MCP tools listed');
   ok((await page.locator('.wake-row').innerText()).includes('自动唤醒'), 'auto-wake control is visible');
   ok((await page.locator('.seg-btn.active[data-key="coordinator"]').innerText()).includes('关闭'), 'coordinator starts off in this isolated fixture');
   await page.click('[data-action="set-wake-config"][data-key="coordinator"][data-value="dsh"]');
@@ -402,6 +421,60 @@ try {
   await page.click('.chat-composer [data-mention="@蓝鲸"]');
   ok((await page.inputValue('#chat-composer-input')).includes('@蓝鲸'), 'new nickname in mention chip');
 
+  await page.click('.settings-button:visible');
+  await page.click('.prefs summary');
+  await page.click('.prefs [data-action="wake-history"]');
+  await page.waitForSelector('.prefs .wake-history details');
+  ok(true, 'mobile wake history loads');
+  await page.click('.modal-x');
+  for (let n=0;n<110;n++) hub.domain.systemMessageTo('lobby','history-probe-'+n);
+  await page.goto(base+'/#/chat');
+  await page.reload();
+  await page.click('[data-action="older"]');
+  await waitText('#chat-messages','history-probe-0');
+  ok(true,'loads earlier chat history');
+  await page.fill('#chat-composer-input','draft-to-keep');
+  await page.reload();
+  await page.waitForSelector('#chat-composer-input');
+  ok((await page.inputValue('#chat-composer-input')) === 'draft-to-keep','chat draft survives refresh');
+  await page.click('[data-action="chat-search"]');
+  await page.fill('#chat-query','history-probe-');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.chat-hits .search-next');
+  await page.click('.chat-hits .search-next');
+  await page.waitForFunction(()=>document.querySelectorAll('.chat-hits details').length===60);
+  ok(true,'global search pages beyond 30 results');
+  await page.click('.modal-x');
+  hub.domain.postMessage(hub.domain.actorRow('dsh'), {channel:'project:whalebridge',body:'unread-probe'});
+  await page.click('[data-channel="project:whalebridge"] .unread-dot');
+  await waitText('#chat-messages','unread-probe');
+  await page.waitForSelector('[data-channel="project:whalebridge"] .unread-dot',{state:'hidden'});
+  ok(true,'unread dot clears after opening project channel');
+  await page.evaluate(()=>{
+    window.testAlerts=[];
+    window.Notification=class {
+      static permission='default';
+      static async requestPermission(){this.permission='granted';return this.permission;}
+      constructor(title,opts){window.testAlerts.push({title,opts});}
+    };
+  });
+  await page.click('.settings-button:visible');
+  await page.selectOption('#desktop-alerts','mentions');
+  await page.click('#modal-form button[type=submit]');
+  await page.waitForSelector('#modal-form',{state:'detached'});
+  hub.domain.postMessage(hub.domain.actorRow('dsh'),{channel:'lobby',body:'@human notify-test'});
+  await page.waitForFunction(()=>window.testAlerts.length===1);
+  ok(!(await page.evaluate(()=>window.testAlerts[0].opts.body)).includes('notify-test'),'mock desktop mention hides message content');
+  const ready=hub.db.prepare("SELECT id FROM tasks WHERE status='ready' LIMIT 1").get();
+  hub.wake.setEnabled(false);
+  hub.domain.dispatchTask(hub.domain.actorRow('human'),ready.id,{assignee:'dsh',reviewer:'codex'});
+  await page.click('[data-nav="agents"]');
+  await page.waitForSelector('.ops-task');
+  ok((await page.locator('.ops-task').first().innerText()).includes(ready.id),'assigned work is visible without a running wake');
+  ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'mobile command center fits the viewport');
+  await page.locator('.ops-task').first().click();
+  await page.waitForSelector('.drawer');
+  ok(true,'assigned task opens from command center');
   if (errors.length) throw new Error('Browser console/page errors:\n' + errors.join('\n'));
   ok(true, 'no browser console or page errors throughout');
   console.log(`\nALL UI E2E CHECKS PASSED: ${passed}`);
