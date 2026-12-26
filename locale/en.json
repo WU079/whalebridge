@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "WhaleBridge · Multi-agent workbench",
-    "description": "Starts the local WhaleBridge workbench at http://127.0.0.1:8790 and registers 15 MCP tools for shared projects, tasks, inbox, messages and peer reviews with Codex and Antigravity. Dispatch, cancellation and final acceptance stay owner-only; data lives in ~/.dsh/whalebridge and the owner entry link is in that folder's entry-url.txt."
+    "description": "Open a local board in the DSH sidebar, link sessions and import Agent Teams tasks. Work with Codex and Antigravity in separate Git worktrees. Owners control dispatch, acceptance and merge. Find the sign-in link in ~/.dsh/whalebridge/entry-url.txt."
   }
 }

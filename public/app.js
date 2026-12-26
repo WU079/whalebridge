@@ -1,3 +1,6 @@
+import {teamViews} from './teams.js';
+import {dshCard,dshLink} from './dsh.js';
+import {deliveryViews} from './delivery.js';
 import {workspaceViews} from './workspace.js';
 import * as sharing from './sharing.js';
 import { icon } from './icons.js';
@@ -451,8 +454,8 @@ function stepHTML(step) {
 }
 
 function runPanelHTML(run, { compact = true } = {}) {
-  const tokens = run.tokensTotal > 0 ? t('run.tokenValue', { n: run.tokensTotal }) : t('run.noTokens');
-  return `<div class="run-panel"><div class="run-head"><div class="run-title">${icon('flow', 15)}<span class="run-id">${escapeHtml(run.id)}</span><span>${escapeHtml(workflowName(run))}</span></div><div style="display:flex;align-items:center;gap:6px">${pillRun(run.status)}${!compact ? `<button type="button" class="icon-btn-soft" data-action="open-run" data-run-id="${escapeHtml(run.id)}" title="${escapeHtml(t('run.viewFull'))}">${icon('arrowUpRight', 14)}</button>` : ''}</div></div><div class="run-steps">${run.steps.map(stepHTML).join('')}</div><div class="run-meta" style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><span>${escapeHtml(t('run.started'))} ${escapeHtml(fmtDateTime(run.startedAt || run.createdAt))}</span><span>${escapeHtml(tokens)}</span></div>${compact ? `<div><button type="button" class="text-link" data-action="open-run" data-run-id="${escapeHtml(run.id)}">${escapeHtml(t('run.viewFull'))} ${icon('chevronRight', 13)}</button></div>` : ''}</div>`;
+  const tokens = run.metered || run.tokensTotal > 0 ? t('run.tokenValue', { n: run.tokensTotal }) : t('run.noTokens');
+  return `<div class="run-panel"><div class="run-head"><div class="run-title">${icon('flow', 15)}<span class="run-id">${escapeHtml(run.id)}</span><span>${escapeHtml(workflowName(run))}</span></div><div style="display:flex;align-items:center;gap:6px">${pillRun(run.status)}${!compact ? `<button type="button" class="icon-btn-soft" data-action="open-run" data-run-id="${escapeHtml(run.id)}" title="${escapeHtml(t('run.viewFull'))}">${icon('arrowUpRight', 14)}</button>` : ''}</div></div>${run.team?`<div class="run-meta">${ui('派活模板','Dispatched with')} · ${escapeHtml(run.team.name)} · v${escapeHtml(run.team.revision)}</div>`:''}${delivery.runInfo(run)}<div class="run-steps">${run.steps.map(stepHTML).join('')}</div><div class="run-meta" style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap"><span>${escapeHtml(t('run.started'))} ${escapeHtml(fmtDateTime(run.startedAt || run.createdAt))}</span><span>${escapeHtml(tokens)}</span></div>${compact ? `<div><button type="button" class="text-link" data-action="open-run" data-run-id="${escapeHtml(run.id)}">${escapeHtml(t('run.viewFull'))} ${icon('chevronRight', 13)}</button></div>` : ''}</div>`;
 }
 
 /* ---------- task drawer ---------- */
@@ -465,16 +468,16 @@ function taskActionRowHTML(task) {
     parts.push(taskActionBtn(task.id, 'ready', t('drawer.action.ready'), 'btn btn-primary btn-sm', 'arrowRight'));
     parts.push(`<span class="drawer-actions-hint">${icon('info', 14)}${escapeHtml(t('drawer.note.backlog'))}</span>`);
   } else if (task.status === 'ready') {
-    parts.push(taskActionBtn(task.id, 'dispatch', t('drawer.action.dispatch'), 'btn btn-primary btn-sm', 'send'));
+    if(!task.blockers.length) parts.push(taskActionBtn(task.id, 'dispatch', t('drawer.action.dispatch'), 'btn btn-primary btn-sm', 'send'));
     parts.push(taskActionBtn(task.id, 'backlog', t('drawer.action.backlog'), 'btn btn-ghost btn-sm', 'arrowLeft'));
-    parts.push(`<span class="drawer-actions-hint">${icon('info', 14)}${escapeHtml(t('drawer.note.ready'))}</span>`);
+    parts.push(`<span class="drawer-actions-hint">${icon('info', 14)}${escapeHtml(task.blockers.length?ui('等待前置任务完成','Waiting for dependencies'):t('drawer.note.ready'))}</span>`);
   } else if (task.status === 'in_progress') {
     const who = run?.currentStep?.assignee || task.assignee;
     parts.push(`<span class="drawer-actions-hint">${icon('activity', 14)}${escapeHtml(t('drawer.note.implementing', { name: who?.name || '—' }))}</span>`);
     parts.push(taskActionBtn(task.id, 'cancel', t('drawer.action.cancel'), 'btn btn-ghost btn-sm', 'close'));
   } else if (task.status === 'review') {
     if (awaiting) {
-      parts.push(taskActionBtn(task.id, 'approve', t('drawer.action.approve'), 'btn btn-primary btn-sm', 'check'));
+      if(!task.blockers.length) parts.push(taskActionBtn(task.id, 'approve', t('drawer.action.approve'), 'btn btn-primary btn-sm', 'check'));
       parts.push(taskActionBtn(task.id, 'request_changes', t('drawer.action.changes'), 'btn btn-amber btn-sm', 'reopen'));
       parts.push('<span class="spacer"></span>');
       parts.push(taskActionBtn(task.id, 'cancel', t('drawer.action.cancel'), 'btn btn-ghost btn-sm', 'close'));
@@ -551,7 +554,9 @@ function taskDrawerHTML(detail) {
     <div class="drawer-scroll" id="drawer-scroll"><div class="drawer-body">
       <div class="drawer-main">
         ${banner}
+        ${delivery.plan(task)}
         ${handoffCard(detail)}
+        ${dshCard(detail.task,ui)}
         <section class="detail-section"><h3>${icon('fileText', 15)}${escapeHtml(t('drawer.description'))}</h3>${desc}</section>
         <section class="detail-section"><h3>${icon('shield', 15)}${escapeHtml(t('drawer.acceptance'))}</h3>${acc}</section>
         ${run ? `<section class="detail-section"><h3>${icon('flow', 15)}${escapeHtml(t('drawer.run'))}</h3>${runPanelHTML(run, { compact: true })}</section>` : ''}
@@ -582,9 +587,11 @@ function runDrawerHTML(run) {
     <div class="drawer-scroll" id="drawer-scroll"><div class="drawer-body" style="grid-template-columns:1fr">
       <div class="drawer-main">
         ${task ? `<div class="run-task-link" data-action="open-task" data-task-id="${escapeHtml(task.id)}">${icon('fileText', 17)}<div class="rt-main"><div class="rt-title">${escapeHtml(task.title)}</div><div class="rt-sub">${escapeHtml(task.id)} · ${escapeHtml(taskStatusLabel(task.status))}</div></div>${icon('chevronRight', 16)}</div>` : ''}
+        ${teams.snapshot(run)}
+        ${delivery.runInfo(run,true)}
         <div class="run-facts">
           <div class="fact"><b>${escapeHtml(workflowName(run))}</b><span>${escapeHtml(t('run.workflow'))}</span></div>
-          <div class="fact"><b>${run.tokensTotal > 0 ? escapeHtml(t('run.tokenValue', { n: run.tokensTotal })) : '—'}</b><span>${escapeHtml(t('run.tokens'))}</span></div>
+          <div class="fact"><b>${run.metered || run.tokensTotal > 0 ? escapeHtml(t('run.tokenValue', { n: run.tokensTotal })) : '—'}</b><span>${escapeHtml(t('run.tokens'))}</span></div>
           <div class="fact"><b>${run.durationMs != null ? escapeHtml(fmtDuration(run.durationMs)) : '—'}</b><span>${escapeHtml(t('run.duration'))}</span></div>
           <div class="fact"><b>${run.startedAt ? escapeHtml(fmtDateTime(run.startedAt)) : '—'}</b><span>${escapeHtml(t('run.started'))}</span></div>
         </div>
@@ -809,7 +816,11 @@ async function renderOverlay({ preserveFocus = false } = {}) {
   const seq = ++state.overlaySeq;
   try {
     const resource = o.kind === 'task' ? 'tasks' : 'runs';
-    const data = await api(`/api/${resource}/${encodeURIComponent(o.id)}`);
+    const [data,dsh]=await Promise.all([
+      api(`/api/${resource}/${encodeURIComponent(o.id)}`),
+      o.kind==='task'?api('/api/dsh?taskId='+encodeURIComponent(o.id)).catch(()=>({links:[]})):null
+    ]);
+    if(o.kind==='task')data.task.dshLinks=dsh.links;
     // An SSE refresh can overlap the first load. Never roll back a newer response.
     if (state.overlay !== o || seq < state.overlayAppliedSeq) return;
     state.overlayAppliedSeq = seq;
@@ -937,13 +948,13 @@ async function renderView({ silent = false, keepScroll = false } = {}) {
       html=await workspace.render(view,seq);
       if(seq!==state.viewSeq||state.view!==view)return;
     } else if (view === 'agents') {
-      const [agentsData, studio, monitor] = await Promise.all([api('/api/agents'), api('/api/studio'),api('/api/monitor')]);
+      const [agentsData, studio, monitor, teamData] = await Promise.all([api('/api/agents'), api('/api/studio'),api('/api/monitor'),loadTeams()]);
       if (seq !== state.viewSeq || state.view !== view) return;
       state.agents = agentsData.agents;
       state.actors = state.actors.map((a) => agentsData.agents.find((x) => x.id === a.id) || a);
       state.tools = studio.tools || [];
       state.toolCount = state.tools.length || state.toolCount;
-      html = agentsHTML(monitor);
+      html = agentsHTML(monitor,teamData);
     }
     if (html !== null && state.viewHtml !== html) {
       viewEl.innerHTML = html;
@@ -1072,7 +1083,7 @@ function taskCardHTML(task) {
   const progressLine = task.status === 'in_progress' ? `<div class="task-progress-inline"><div class="progress"><i style="width:${Number(task.progress) || 0}%"></i></div><span>${Number(task.progress) || 0}%</span></div>` : '';
   const due = task.dueDate ? `<span class="metric">${icon('clock', 11)}${escapeHtml(dueLabel(task.dueDate))}</span>` : '';
   const awaitFlag = awaiting ? `<span class="metric task-await-flag">${icon('shield', 12)}${escapeHtml(t('board.awaitingFlag'))}</span>` : '';
-  return `<article class="task-card" data-action="open-task" data-task-id="${escapeHtml(task.id)}" data-project="${escapeHtml(task.projectId)}" data-assignee="${escapeHtml(task.assigneeId || '')}" data-status="${escapeHtml(task.status)}" ${draggable ? 'draggable="true"' : ''}><div class="task-card-top"><span class="task-key">${escapeHtml(task.id)}</span>${priorityBadge(task.priority)}</div><h3 class="task-card-title">${escapeHtml(task.title)}</h3>${task.labels?.length ? `<div class="task-labels">${task.labels.slice(0, 3).map((l) => `<span class="label-chip">${escapeHtml(l)}</span>`).join('')}${task.labels.length > 3 ? `<span class="label-chip">+${task.labels.length - 3}</span>` : ''}</div>` : ''}${task.next.stepId?`<div class="relay-status">${escapeHtml(actionLabel(task.next))}</div>`:''}${progressLine}<div class="task-card-foot"><div class="task-people">${a ? `<span class="task-person">${avatar(a, 'xs')}<span class="name">${escapeHtml(a.name)}</span></span>` : `<span class="task-person unassigned">${avatar(null, 'xs')}<span class="name">${escapeHtml(t('drawer.unassigned'))}</span></span>`}${reviewer ? `<span class="task-person" title="${escapeHtml(t('drawer.meta.reviewer'))}">${avatar(reviewer, 'xs')}</span>` : ''}</div><div class="task-foot-right">${awaitFlag}${due}${task.commentCount ? `<span class="metric">${icon('comment', 11)}${task.commentCount}</span>` : ''}</div></div></article>`;
+  return `<article class="task-card" data-action="open-task" data-task-id="${escapeHtml(task.id)}" data-project="${escapeHtml(task.projectId)}" data-assignee="${escapeHtml(task.assigneeId || '')}" data-status="${escapeHtml(task.status)}" ${draggable ? 'draggable="true"' : ''}><div class="task-card-top"><span class="task-key">${escapeHtml(task.id)}</span>${priorityBadge(task.priority)}</div><h3 class="task-card-title">${escapeHtml(task.title)}</h3>${task.labels?.length ? `<div class="task-labels">${task.labels.slice(0, 3).map((l) => `<span class="label-chip">${escapeHtml(l)}</span>`).join('')}${task.labels.length > 3 ? `<span class="label-chip">+${task.labels.length - 3}</span>` : ''}</div>` : ''}${delivery.warnings(task,true)}${task.next.stepId?`<div class="relay-status">${escapeHtml(actionLabel(task.next))}</div>`:''}${progressLine}<div class="task-card-foot"><div class="task-people">${a ? `<span class="task-person">${avatar(a, 'xs')}<span class="name">${escapeHtml(a.name)}</span></span>` : `<span class="task-person unassigned">${avatar(null, 'xs')}<span class="name">${escapeHtml(t('drawer.unassigned'))}</span></span>`}${reviewer ? `<span class="task-person" title="${escapeHtml(t('drawer.meta.reviewer'))}">${avatar(reviewer, 'xs')}</span>` : ''}</div><div class="task-foot-right">${awaitFlag}${due}${task.commentCount ? `<span class="metric">${icon('comment', 11)}${task.commentCount}</span>` : ''}</div></div></article>`;
 }
 
 function boardHTML(tasks) {
@@ -1336,7 +1347,7 @@ function runsHTML() {
   const rows = filtered.map((r) => {
     const done = r.steps.filter((s) => s.status === 'done').length;
     const ic = r.status === 'completed' ? 'check' : r.status === 'cancelled' ? 'close' : r.status === 'awaiting_human' ? 'shield' : 'flow';
-    return `<div class="card run-row" data-action="open-run" data-run-id="${escapeHtml(r.id)}"><span class="run-row-icon ${escapeHtml(r.status)}">${icon(ic, 18)}</span><div class="run-row-main"><div class="run-row-title"><span>${escapeHtml(r.task?.title || r.taskId)}</span><span class="task-key">${escapeHtml(r.taskId || '')}</span></div><div class="run-row-meta"><span class="mono">${escapeHtml(r.id)}</span><span>${escapeHtml(t('runs.meta.workflow', { workflow: workflowName(r), started: fmtDateTime(r.startedAt || r.createdAt) }))}</span><span>${escapeHtml(t('runs.meta.steps', { done, total: r.steps.length }))}</span></div></div><div class="run-row-right"><div class="run-steps-mini">${r.steps.map((s) => `<span class="mini-step ${escapeHtml(s.status)}"></span>`).join('')}</div><span class="run-tokens">${r.tokensTotal > 0 ? escapeHtml(t('runs.tokenShort', { n: r.tokensTotal })) : '—'}</span>${pillRun(r.status)}${icon('chevronRight', 16)}</div></div>`;
+    return `<div class="card run-row" data-action="open-run" data-run-id="${escapeHtml(r.id)}"><span class="run-row-icon ${escapeHtml(r.status)}">${icon(ic, 18)}</span><div class="run-row-main"><div class="run-row-title"><span>${escapeHtml(r.task?.title || r.taskId)}</span><span class="task-key">${escapeHtml(r.taskId || '')}</span></div><div class="run-row-meta"><span class="mono">${escapeHtml(r.id)}</span><span>${escapeHtml(t('runs.meta.workflow', { workflow: workflowName(r), started: fmtDateTime(r.startedAt || r.createdAt) }))}</span><span>${escapeHtml(t('runs.meta.steps', { done, total: r.steps.length }))}</span></div></div><div class="run-row-right"><div class="run-steps-mini">${r.steps.map((s) => `<span class="mini-step ${escapeHtml(s.status)}"></span>`).join('')}</div><span class="run-tokens">${r.metered || r.tokensTotal > 0 ? escapeHtml(t('runs.tokenShort', { n: r.tokensTotal })) : '—'}</span>${pillRun(r.status)}${icon('chevronRight', 16)}</div></div>`;
   }).join('');
   const list = rows ? `<div class="runs-list">${rows}</div>` : `<div class="card card-pad"><div class="empty"><div class="empty-icon">${icon('flow', 19)}</div><strong>${escapeHtml(t('runs.emptyTitle'))}</strong><span>${escapeHtml(t('runs.emptySub'))}</span><a class="btn btn-soft btn-sm" href="#/board">${escapeHtml(t('ov.openBoard'))} ${icon('arrowRight', 13)}</a></div></div>`;
   return `<div class="page-intro"><div><h2>${escapeHtml(t('runs.introTitle'))}</h2><p>${escapeHtml(t('runs.introDesc'))}</p></div></div><div class="eyebrow" style="margin-bottom:9px">${escapeHtml(t('runs.templates'))}</div><div class="workflow-row">${workflows}</div><div class="section-head" style="margin-bottom:11px"><h2 class="section-title">${icon('runs', 17)}${escapeHtml(t('runs.records'))}<span class="count">${state.runs.length}</span></h2><div class="toolbar-group">${filterTabs}</div></div>${list}`;
@@ -1381,7 +1392,12 @@ function wakeSettingsHTML(agents) {
   return `<div class="wake-panel"><div class="wake-row"><div class="rule-text"><b>${escapeHtml(t('wake.title'))}</b> · ${escapeHtml(t(wakeOn ? 'wake.descOn' : 'wake.descOff'))}</div><button type="button" class="btn ${wakeOn ? 'btn-soft' : 'btn-primary'} btn-sm" data-action="toggle-wake">${escapeHtml(t(wakeOn ? 'wake.turnOff' : 'wake.turnOn'))}</button></div><div class="wake-options"><div class="wake-option"><div class="wake-option-copy"><div class="wake-option-label">${escapeHtml(t('wake.coordinatorLabel'))}</div><div class="wake-option-desc">${escapeHtml(t('wake.coordinatorDesc'))}</div></div><div class="segmented" role="group" aria-label="${escapeHtml(t('wake.coordinatorLabel'))}">${coordButtons}</div></div><div class="wake-option"><div class="wake-option-copy"><div class="wake-option-label">${escapeHtml(t('wake.agentWakeLabel'))}</div><div class="wake-option-desc">${escapeHtml(t('wake.agentWakeDesc', { n: maxDepth }))}</div></div><div class="segmented" role="group" aria-label="${escapeHtml(t('wake.agentWakeLabel'))}">${agentButtons}</div></div>${convSection}</div><div><button type="button" class="btn btn-soft btn-sm" data-action="wake-history">${ui('查看 / 刷新最近 25 次唤醒','View / refresh last 25 wakes')}</button><div class="wake-history"></div></div></div>`;
 }
 
-function agentsHTML(monitor) {
+async function loadTeams() {
+  try { return await api('/api/teams'); }
+  catch (e) { if(e.status===404)return null; throw e; }
+}
+
+function agentsHTML(monitor,teamData) {
   const agents = sortAgents(state.agents.filter((a) => a.kind === 'agent'));
   const connected = agents.filter((a) => a.integration?.configured).length;
   const cards = agents.map((raw) => {
@@ -1392,7 +1408,7 @@ function agentsHTML(monitor) {
   }).join('');
   const rules = [1, 2, 3, 4].map((n) => `<div class="rule-row"><span class="rule-num">${n}</span><div class="rule-text">${t('agents.rules.' + n)}</div></div>`).join('');
   const tools = (state.tools || []).map((tool) => `<span class="tool-chip" title="${escapeHtml(tool.description || '')}">${escapeHtml(tool.name)}</span>`).join('');
-  return `<section class="agents-hero"><div class="agents-hero-copy"><h2>${escapeHtml(t('agents.heroTitle'))}</h2><p>${escapeHtml(t('agents.heroDesc'))}</p></div><div class="agents-hero-stats"><div class="hero-stat"><b>${connected}<span style="font-size:13px;opacity:.65"> / ${agents.length}</span></b><span>${escapeHtml(t('agents.stat.connected'))}</span></div><div class="hero-stat"><b>${state.tools.length || state.toolCount}</b><span>${escapeHtml(t('agents.stat.tools'))}</span></div><div class="hero-stat"><b>2</b><span>${escapeHtml(t('agents.stat.gates'))}</span></div></div></section>${commandCenter(monitor)}<div class="agents-grid">${cards}</div><div class="guide-grid"><section class="card card-pad"><div class="section-head"><h2 class="section-title">${icon('shield', 17)}${escapeHtml(t('agents.rulesTitle'))}</h2></div><div class="rules-list">${rules}</div>${wakeSettingsHTML(agents)}</section><section class="card card-pad"><div class="section-head"><h2 class="section-title">${icon('terminal', 17)}${escapeHtml(t('agents.toolsTitle'))}</h2><span class="section-note">${escapeHtml(t('agents.toolsNote', { n: state.tools.length || state.toolCount }))}</span></div><div class="tools-cloud">${tools}</div></section></div>`;
+  return `<section class="agents-hero"><div class="agents-hero-copy"><h2>${escapeHtml(t('agents.heroTitle'))}</h2><p>${escapeHtml(t('agents.heroDesc'))}</p></div><div class="agents-hero-stats"><div class="hero-stat"><b>${connected}<span style="font-size:13px;opacity:.65"> / ${agents.length}</span></b><span>${escapeHtml(t('agents.stat.connected'))}</span></div><div class="hero-stat"><b>${state.tools.length || state.toolCount}</b><span>${escapeHtml(t('agents.stat.tools'))}</span></div><div class="hero-stat"><b>2</b><span>${escapeHtml(t('agents.stat.gates'))}</span></div></div></section>${commandCenter(monitor)}${teams.panel(teamData)}<div class="agents-grid">${cards}</div><div class="guide-grid"><section class="card card-pad"><div class="section-head"><h2 class="section-title">${icon('shield', 17)}${escapeHtml(t('agents.rulesTitle'))}</h2></div><div class="rules-list">${rules}</div>${wakeSettingsHTML(agents)}</section><section class="card card-pad"><div class="section-head"><h2 class="section-title">${icon('terminal', 17)}${escapeHtml(t('agents.toolsTitle'))}</h2><span class="section-note">${escapeHtml(t('agents.toolsNote', { n: state.tools.length || state.toolCount }))}</span></div><div class="tools-cloud">${tools}</div></section></div>`;
 }
 
 /* ---------- task action modals ---------- */
@@ -1403,17 +1419,17 @@ async function fetchDetail(taskId) {
 }
 
 async function openDispatchModal(taskId) {
-  let detail;
-  try { detail = await fetchDetail(taskId); } catch (err) { toast(t('toast.actionFailed', { msg: err.message }), 'error'); return; }
+  let detail,teamData;
+  try { [detail,teamData] = await Promise.all([fetchDetail(taskId),loadTeams()]); } catch (err) { toast(t('toast.actionFailed', { msg: err.message }), 'error'); return; }
   const task = detail.task;
   const agents = agentList();
   if (!agents.length) { toast(t('toast.actionFailed', { msg: 'No agents' }), 'error'); return; }
   let assignee = task.assignee?.id && agents.some((a) => a.id === task.assignee.id) ? task.assignee.id : agents[0].id;
   let reviewer = task.reviewer?.id && agents.some((a) => a.id === task.reviewer.id) ? task.reviewer.id : '';
   if (!reviewer || reviewer === assignee) reviewer = (agents.find((a) => a.id !== assignee) || {}).id || '';
-  const wfList = state.workflows;
+  const wfList = state.workflows.filter(w=>!task.checks.length||w.steps.some(s=>s.key==='review'));
   const defaultWf = agents.length >= 2 ? (wfList.find((w) => w.id === 'standard') || wfList[0])?.id : (wfList.find((w) => w.id === 'direct') || wfList[0])?.id;
-  const body = `<div class="form-error" role="alert"></div><div class="field"><label for="dispatch-assignee">${escapeHtml(t('dispatch.assignee'))}</label><select class="select" id="dispatch-assignee">${agentOptions(assignee)}</select></div><div class="field" id="dispatch-reviewer-field"><label for="dispatch-reviewer">${escapeHtml(t('dispatch.reviewer'))}</label><select class="select" id="dispatch-reviewer"></select></div><div class="field"><label for="dispatch-workflow">${escapeHtml(t('dispatch.workflow'))}</label><select class="select" id="dispatch-workflow">${wfList.map((w) => `<option value="${escapeHtml(w.id)}" ${w.id === defaultWf ? 'selected' : ''}>${escapeHtml(workflowName(w))} — ${escapeHtml(workflowDesc(w))}</option>`).join('')}</select></div><div class="field"><label for="dispatch-note">${escapeHtml(t('dispatch.noteLabel'))} <span class="hint">${escapeHtml(t('common.optional'))}</span></label><textarea class="textarea" id="dispatch-note" rows="3" placeholder="${escapeHtml(t('dispatch.notePlaceholder'))}"></textarea></div>`;
+  const body = `<div class="form-error" role="alert"></div>${delivery.plan(task)}<p class="delivery-plan">${state.projects.find(p=>p.id===task.projectId)?.repoPath?ui('将从当前分支的已提交版本创建独立工作树。未提交改动不会复制，验收后需手动合并。','Creates a worktree from committed HEAD. Local edits are excluded. Merge separately after acceptance.'):ui('未绑定仓库，将使用独立空目录，无法合并。','No repository. Uses an empty private folder without merge.')}</p>${teams.selector(teamData?.teams||[],wfList)}<div class="field"><label for="dispatch-assignee">${escapeHtml(t('dispatch.assignee'))}</label><select class="select" id="dispatch-assignee">${agentOptions(assignee)}</select></div><div class="field" id="dispatch-reviewer-field"><label for="dispatch-reviewer">${escapeHtml(t('dispatch.reviewer'))}</label><select class="select" id="dispatch-reviewer"></select></div><div class="field"><label for="dispatch-workflow">${escapeHtml(t('dispatch.workflow'))}</label><select class="select" id="dispatch-workflow">${wfList.map((w) => `<option value="${escapeHtml(w.id)}" ${w.id === defaultWf ? 'selected' : ''}>${escapeHtml(workflowName(w))} — ${escapeHtml(workflowDesc(w))}</option>`).join('')}</select></div><div class="field"><label for="dispatch-note">${escapeHtml(t('dispatch.noteLabel'))} <span class="hint">${escapeHtml(t('common.optional'))}</span></label><textarea class="textarea" id="dispatch-note" rows="3" placeholder="${escapeHtml(t('dispatch.notePlaceholder'))}"></textarea></div>`;
   const footer = `<button type="button" class="btn btn-ghost" data-action="close-modal">${escapeHtml(t('common.cancel'))}</button><button type="submit" class="btn btn-primary">${icon('send', 15)}${escapeHtml(t('dispatch.confirm'))}</button>`;
   const modal = openModal({ title: t('dispatch.title', { id: task.id }), subtitle: t('dispatch.sub'), width: '620px', body, footer });
   const form = modal.querySelector('#modal-form');
@@ -1439,6 +1455,7 @@ async function openDispatchModal(taskId) {
   assigneeSel.addEventListener('change', () => { if (needsReviewNow) fillReviewer(reviewerSel.value); });
   wfSel.addEventListener('change', syncForm);
   syncForm();
+  const selectedTeam=teams.bindDispatch(form,teamData?.teams||[],syncForm);
   wireModalForm(form, async () => {
     const assigneeId = assigneeSel.value;
     const wfId = wfSel.value;
@@ -1450,7 +1467,7 @@ async function openDispatchModal(taskId) {
       if (!reviewerId) throw new Error(t('dispatch.needReviewer'));
       if (reviewerId === assigneeId) throw new Error(t('dispatch.sameAgent'));
     }
-    const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/action`, { method: 'POST', body: { action: 'dispatch', assignee: assigneeId, reviewer: reviewerId, workflowId: wfId, note: note.value.trim() } });
+    const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/action`, { method: 'POST', body: { action: 'dispatch', ...selectedTeam(), assignee: assigneeId, reviewer: reviewerId, workflowId: wfId, note: note.value.trim() } });
     const runId = res.detail?.task?.activeRun?.id || res.detail?.runs?.[0]?.id || '';
     const assigneeName = agentList().find((a) => a.id === assigneeId)?.name || assigneeId;
     closeModal();
@@ -1520,7 +1537,7 @@ async function openNewTaskModal({ projectId = null, status = null } = {}) {
   if (!activeProjects.length) { toast(t('projects.emptyDesc'), 'info'); await openProjectModal(); return; }
   const chosenProject = projectId && activeProjects.some((p) => p.id === projectId) ? projectId : activeProjects[0].id;
   const chosenStatus = status === 'ready' ? 'ready' : 'backlog';
-  const body = `<div class="form-error" role="alert"></div><div class="field"><label for="nt-project">${escapeHtml(t('taskModal.field.project'))}</label><select class="select" id="nt-project">${projectOptions(chosenProject)}</select></div><div class="field"><label for="nt-title">${escapeHtml(t('taskModal.field.title'))}</label><input class="input" id="nt-title" maxlength="200" placeholder="${escapeHtml(t('taskModal.titlePh'))}" autocomplete="off"></div><div class="field"><label for="nt-description">${escapeHtml(t('taskModal.field.description'))} <span class="hint">${escapeHtml(t('common.optional'))}</span></label><textarea class="textarea" id="nt-description" rows="4" placeholder="${escapeHtml(t('taskModal.descPh'))}"></textarea></div><div class="field"><label for="nt-acceptance">${escapeHtml(t('taskModal.field.acceptance'))} <span class="hint">Markdown · - [ ]</span></label><textarea class="textarea" id="nt-acceptance" rows="4" placeholder="${escapeHtml(t('taskModal.accPh'))}"></textarea></div><div class="form-row-3"><div class="field"><label for="nt-status">${escapeHtml(t('taskModal.field.status'))}</label><select class="select" id="nt-status"><option value="backlog" ${chosenStatus === 'backlog' ? 'selected' : ''}>${escapeHtml(taskStatusLabel('backlog'))}</option><option value="ready" ${chosenStatus === 'ready' ? 'selected' : ''}>${escapeHtml(taskStatusLabel('ready'))}</option></select></div><div class="field"><label for="nt-priority">${escapeHtml(t('taskModal.field.priority'))}</label><select class="select" id="nt-priority">${priorityOptions('medium')}</select></div><div class="field"><label for="nt-due">${escapeHtml(t('taskModal.field.due'))} <span class="hint">${escapeHtml(t('common.optional'))}</span></label><input class="input" id="nt-due" type="date"></div></div><div class="form-row"><div class="field"><label for="nt-assignee">${escapeHtml(t('taskModal.field.assignee'))} <span class="hint">${escapeHtml(t('common.optional'))}</span></label><select class="select" id="nt-assignee">${agentOptions('', { includeNone: true, noneLabel: t('taskModal.unassigned') })}</select></div><div class="field"><label for="nt-reviewer">${escapeHtml(t('taskModal.field.reviewer'))} <span class="hint">${escapeHtml(t('common.optional'))}</span></label><select class="select" id="nt-reviewer">${agentOptions('', { includeNone: true, noneLabel: t('taskModal.unassigned') })}</select></div></div><div class="field" style="margin-bottom:6px"><label for="nt-labels">${escapeHtml(t('taskModal.field.labels'))} <span class="hint">${escapeHtml(t('taskModal.labelsHint'))}</span></label><input class="input" id="nt-labels" placeholder="${escapeHtml(t('taskModal.labelsPh'))}" autocomplete="off"></div>`;
+  const body = `<div class="form-error" role="alert"></div><div class="field"><label for="nt-project">${escapeHtml(t('taskModal.field.project'))}</label><select class="select" id="nt-project">${projectOptions(chosenProject)}</select></div><div class="field"><label for="nt-title">${escapeHtml(t('taskModal.field.title'))}</label><input class="input" id="nt-title" maxlength="200" placeholder="${escapeHtml(t('taskModal.titlePh'))}" autocomplete="off"></div><div class="field"><label for="nt-description">${escapeHtml(t('taskModal.field.description'))} <span class="hint">${escapeHtml(t('common.optional'))}</span></label><textarea class="textarea" id="nt-description" rows="4" placeholder="${escapeHtml(t('taskModal.descPh'))}"></textarea></div><div class="field"><label for="nt-acceptance">${escapeHtml(t('taskModal.field.acceptance'))} <span class="hint">Markdown · - [ ]</span></label><textarea class="textarea" id="nt-acceptance" rows="4" placeholder="${escapeHtml(t('taskModal.accPh'))}"></textarea></div>${delivery.fields('nt')}<div class="form-row-3"><div class="field"><label for="nt-status">${escapeHtml(t('taskModal.field.status'))}</label><select class="select" id="nt-status"><option value="backlog" ${chosenStatus === 'backlog' ? 'selected' : ''}>${escapeHtml(taskStatusLabel('backlog'))}</option><option value="ready" ${chosenStatus === 'ready' ? 'selected' : ''}>${escapeHtml(taskStatusLabel('ready'))}</option></select></div><div class="field"><label for="nt-priority">${escapeHtml(t('taskModal.field.priority'))}</label><select class="select" id="nt-priority">${priorityOptions('medium')}</select></div><div class="field"><label for="nt-due">${escapeHtml(t('taskModal.field.due'))} <span class="hint">${escapeHtml(t('common.optional'))}</span></label><input class="input" id="nt-due" type="date"></div></div><div class="form-row"><div class="field"><label for="nt-assignee">${escapeHtml(t('taskModal.field.assignee'))} <span class="hint">${escapeHtml(t('common.optional'))}</span></label><select class="select" id="nt-assignee">${agentOptions('', { includeNone: true, noneLabel: t('taskModal.unassigned') })}</select></div><div class="field"><label for="nt-reviewer">${escapeHtml(t('taskModal.field.reviewer'))} <span class="hint">${escapeHtml(t('common.optional'))}</span></label><select class="select" id="nt-reviewer">${agentOptions('', { includeNone: true, noneLabel: t('taskModal.unassigned') })}</select></div></div><div class="field" style="margin-bottom:6px"><label for="nt-labels">${escapeHtml(t('taskModal.field.labels'))} <span class="hint">${escapeHtml(t('taskModal.labelsHint'))}</span></label><input class="input" id="nt-labels" placeholder="${escapeHtml(t('taskModal.labelsPh'))}" autocomplete="off"></div>`;
   const footer = `<button type="button" class="btn btn-ghost" data-action="close-modal">${escapeHtml(t('common.cancel'))}</button><button type="submit" class="btn btn-primary">${icon('plus', 15)}${escapeHtml(t('taskModal.create'))}</button>`;
   const modal = openModal({ title: t('taskModal.newTitle'), subtitle: t('taskModal.newSub'), width: '660px', body, footer });
   const form = modal.querySelector('#modal-form');
@@ -1532,7 +1549,7 @@ async function openNewTaskModal({ projectId = null, status = null } = {}) {
     const assignee = form.querySelector('#nt-assignee').value || null;
     const reviewer = form.querySelector('#nt-reviewer').value || null;
     if (assignee && reviewer && assignee === reviewer) throw new Error(t('taskModal.sameAgent'));
-    const res = await api('/api/tasks', { method: 'POST', body: { projectId: projectIdSel, title, description: form.querySelector('#nt-description').value, acceptance: form.querySelector('#nt-acceptance').value, status: form.querySelector('#nt-status').value, priority: form.querySelector('#nt-priority').value, assignee, reviewer, dueDate: form.querySelector('#nt-due').value || null, labels: form.querySelector('#nt-labels').value } });
+    const res = await api('/api/tasks', { method: 'POST', body: { ...delivery.read(form,'nt'),projectId: projectIdSel, title, description: form.querySelector('#nt-description').value, acceptance: form.querySelector('#nt-acceptance').value, status: form.querySelector('#nt-status').value, priority: form.querySelector('#nt-priority').value, assignee, reviewer, dueDate: form.querySelector('#nt-due').value || null, labels: form.querySelector('#nt-labels').value } });
     closeModal();
     toast(t('toast.taskCreated', { id: res.task.id }), 'success');
     await refreshAll();
@@ -1547,14 +1564,14 @@ async function openTaskEditModal(taskId) {
   const canReassign = task.status === 'backlog' || task.status === 'ready';
   const assign = localizedActor(task.assignee);
   const rev = localizedActor(task.reviewer);
-  const body = `<div class="form-error" role="alert"></div><div class="field"><label for="et-title">${escapeHtml(t('taskModal.field.title'))}</label><input class="input" id="et-title" maxlength="200" value="${escapeHtml(task.title)}" autocomplete="off"></div><div class="field"><label for="et-description">${escapeHtml(t('taskModal.field.description'))}</label><textarea class="textarea" id="et-description" rows="5">${escapeHtml(task.description || '')}</textarea></div><div class="field"><label for="et-acceptance">${escapeHtml(t('taskModal.field.acceptance'))}</label><textarea class="textarea" id="et-acceptance" rows="4">${escapeHtml(task.acceptance || '')}</textarea></div><div class="form-row-3"><div class="field"><label for="et-priority">${escapeHtml(t('taskModal.field.priority'))}</label><select class="select" id="et-priority">${priorityOptions(task.priority)}</select></div><div class="field"><label for="et-due">${escapeHtml(t('taskModal.field.due'))}</label><input class="input" id="et-due" type="date" value="${escapeHtml(task.dueDate || '')}"></div><div class="field"><label for="et-labels">${escapeHtml(t('taskModal.field.labels'))}</label><input class="input" id="et-labels" value="${escapeHtml((task.labels || []).join(', '))}" placeholder="${escapeHtml(t('taskModal.labelsPh'))}" autocomplete="off"></div></div>${canReassign ? `<div class="form-row"><div class="field"><label for="et-assignee">${escapeHtml(t('taskModal.field.assignee'))}</label><select class="select" id="et-assignee">${agentOptions(task.assigneeId || '', { includeNone: true, noneLabel: t('taskModal.unassigned') })}</select></div><div class="field"><label for="et-reviewer">${escapeHtml(t('taskModal.field.reviewer'))}</label><select class="select" id="et-reviewer">${agentOptions(task.reviewerId || '', { includeNone: true, noneLabel: t('taskModal.unassigned') })}</select></div></div>` : `<div class="field"><label>${escapeHtml(t('taskModal.field.assignee'))} / ${escapeHtml(t('taskModal.field.reviewer'))}</label><div class="meta-value">${assign ? `${avatar(assign, 'sm')}<span>${escapeHtml(assign.name)}</span>` : `<span class="sub">${escapeHtml(t('drawer.unassigned'))}</span>`}<span class="sub">→</span>${rev ? `${avatar(rev, 'sm')}<span>${escapeHtml(rev.name)}</span>` : `<span class="sub">${escapeHtml(t('drawer.none'))}</span>`}</div></div>`}`;
+  const body = `<div class="form-error" role="alert"></div><div class="field"><label for="et-title">${escapeHtml(t('taskModal.field.title'))}</label><input class="input" id="et-title" maxlength="200" value="${escapeHtml(task.title)}" autocomplete="off"></div><div class="field"><label for="et-description">${escapeHtml(t('taskModal.field.description'))}</label><textarea class="textarea" id="et-description" rows="5">${escapeHtml(task.description || '')}</textarea></div><div class="field"><label for="et-acceptance">${escapeHtml(t('taskModal.field.acceptance'))}</label><textarea class="textarea" id="et-acceptance" rows="4">${escapeHtml(task.acceptance || '')}</textarea></div>${canReassign?delivery.fields('et',task):delivery.plan(task)}<div class="form-row-3"><div class="field"><label for="et-priority">${escapeHtml(t('taskModal.field.priority'))}</label><select class="select" id="et-priority">${priorityOptions(task.priority)}</select></div><div class="field"><label for="et-due">${escapeHtml(t('taskModal.field.due'))}</label><input class="input" id="et-due" type="date" value="${escapeHtml(task.dueDate || '')}"></div><div class="field"><label for="et-labels">${escapeHtml(t('taskModal.field.labels'))}</label><input class="input" id="et-labels" value="${escapeHtml((task.labels || []).join(', '))}" placeholder="${escapeHtml(t('taskModal.labelsPh'))}" autocomplete="off"></div></div>${canReassign ? `<div class="form-row"><div class="field"><label for="et-assignee">${escapeHtml(t('taskModal.field.assignee'))}</label><select class="select" id="et-assignee">${agentOptions(task.assigneeId || '', { includeNone: true, noneLabel: t('taskModal.unassigned') })}</select></div><div class="field"><label for="et-reviewer">${escapeHtml(t('taskModal.field.reviewer'))}</label><select class="select" id="et-reviewer">${agentOptions(task.reviewerId || '', { includeNone: true, noneLabel: t('taskModal.unassigned') })}</select></div></div>` : `<div class="field"><label>${escapeHtml(t('taskModal.field.assignee'))} / ${escapeHtml(t('taskModal.field.reviewer'))}</label><div class="meta-value">${assign ? `${avatar(assign, 'sm')}<span>${escapeHtml(assign.name)}</span>` : `<span class="sub">${escapeHtml(t('drawer.unassigned'))}</span>`}<span class="sub">→</span>${rev ? `${avatar(rev, 'sm')}<span>${escapeHtml(rev.name)}</span>` : `<span class="sub">${escapeHtml(t('drawer.none'))}</span>`}</div></div>`}`;
   const footer = `<button type="button" class="btn btn-ghost" data-action="close-modal">${escapeHtml(t('common.cancel'))}</button><button type="submit" class="btn btn-primary">${icon('check', 15)}${escapeHtml(t('taskModal.save'))}</button>`;
   const modal = openModal({ title: t('taskModal.editTitle', { id: task.id }), subtitle: t('taskModal.editSub'), width: '660px', body, footer });
   const form = modal.querySelector('#modal-form');
   wireModalForm(form, async () => {
     const title = form.querySelector('#et-title').value.trim();
     if (!title) throw new Error(t('taskModal.titleRequired'));
-    const payload = { title, description: form.querySelector('#et-description').value, acceptance: form.querySelector('#et-acceptance').value, priority: form.querySelector('#et-priority').value, dueDate: form.querySelector('#et-due').value || null, labels: form.querySelector('#et-labels').value };
+    const payload = { ...(canReassign?delivery.read(form,'et'):{}),title, description: form.querySelector('#et-description').value, acceptance: form.querySelector('#et-acceptance').value, priority: form.querySelector('#et-priority').value, dueDate: form.querySelector('#et-due').value || null, labels: form.querySelector('#et-labels').value };
     if (canReassign) {
       const assignee = form.querySelector('#et-assignee').value || null;
       const reviewer = form.querySelector('#et-reviewer').value || null;
@@ -1834,6 +1851,8 @@ async function handleDocumentClick(e) {
   const action = el.dataset.action;
   try {
     switch (action) {
+      case 'team': await teams.action(el); break;
+      case 'dsh-link': await dshLink(el,{ui,api,openModal,closeModal,wireModalForm,refreshAll,toast}); break;
       case 'workspace': await workspace.action(el); break;
       case 'chat-search': openChatSearch(); break;
       case 'older': await loadOlder(el); break;
@@ -1861,6 +1880,7 @@ async function handleDocumentClick(e) {
       case 'new-task': await openNewTaskModal({ projectId: el.dataset.projectId || (state.board.project !== 'all' ? state.board.project : null), status: el.dataset.status || null }); break;
       case 'new-project': await openProjectModal(); break;
       case 'task-action': await handleTaskActionClick(el); break;
+      case 'merge-preview': await delivery.preview(el.dataset.id); break;
       case 'open-run': await openRun(el.dataset.runId); break;
       case 'run-filter': state.runsFilter = el.dataset.filter || 'all'; await renderView({ silent: true, keepScroll: true }); break;
       case 'agent-setup': await openSetupModal(el.dataset.agentId); break;
@@ -2075,6 +2095,8 @@ sharing.initSharing({ui,toast,key:fileKey,token:()=>state.token,title:channelDis
   visible:m=>m.taskId ? state.overlay?.id===m.taskId : !state.overlay && state.view==='chat' && state.chat.channel===m.channel,
   open:m=>{ if (state.modalOpen) closeModal(); if (m.taskId) openTask(m.taskId); else navigate('#/chat?channel='+encodeURIComponent(m.channel)); }
 });
+const teams=teamViews({state,ui,api,agentList,actorById,avatar,agentOptions,workflowName,openModal,closeModal,wireModalForm,toast,renderView});
+const delivery=deliveryViews({ui,actorById,fmtDateTime,api,openModal,closeModal,wireModalForm,refreshAll,toast});
 const workspace=workspaceViews({state,ui,api,openModal,closeModal,wireModalForm,renderView,toast,agentList,actorById,avatar,fmtDateTime,openNewTaskModal,navigate});
 init();
 

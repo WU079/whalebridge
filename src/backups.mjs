@@ -5,8 +5,8 @@ import { DatabaseSync, backup } from 'node:sqlite';
 import { openDatabase, SCHEMA_VERSION } from './db.mjs';
 import { HubError } from './errors.mjs';
 
-const tables=['meta','agents','projects','tasks','messages','workflows','runs','run_steps','activities',
-  'integrations','wake_jobs','wake_conversations','avatars','attachments','file_claims','claim_notices','memories','meetings','meeting_turns'];
+const tables=['meta','agents','projects','tasks','messages','workflows','runs','run_steps','check_runs','team_templates','team_usage','activities',
+  'integrations','wake_jobs','wake_conversations','avatars','attachments','file_claims','claim_notices','memories','meetings','meeting_turns','dsh_links'];
 const pattern=/^(daily|manual|safety|upgrade)-(\d+)-[a-f0-9]{8}\.sqlite$/;
 const nameFor=kind=>kind+'-'+Date.now()+'-'+crypto.randomBytes(4).toString('hex')+'.sqlite';
 const folder=dir=>path.join(dir,'backups');
@@ -93,7 +93,7 @@ export function createBackups(db,dir,domain,wake) {
   }
   function restore(name,confirmation) {
     if(confirmation!==name) throw new HubError('请确认要恢复的快照',409);
-    if(running||wake.monitor().active.length||db.prepare("SELECT 1 FROM meetings WHERE status='running'").get())
+    if(domain.checks.busy()||running||wake.monitor().active.length||db.prepare("SELECT 1 FROM meetings WHERE status='running'").get())
       throw new HubError('请先结束正在运行的会议、唤醒和备份，清空队列再恢复。',409);
     const source=file(name);
     const preview=verify(source);
@@ -117,10 +117,11 @@ export function createBackups(db,dir,domain,wake) {
           db.exec('INSERT INTO main.'+table+' ('+cols+') SELECT '+cols+' FROM snap.'+table);
         }
         for (const a of tokens) db.prepare('UPDATE agents SET token_hash=? WHERE id=?').run(a.token_hash,a.id);
-        db.exec("UPDATE wake_jobs SET status='interrupted',detail='已恢复历史快照，未重新执行' WHERE status IN ('running','queued','dispatched'); UPDATE meetings SET status='paused',turn_key=NULL,reason='恢复后请手动继续' WHERE status='running';");
+        db.exec("UPDATE check_runs SET status='interrupted' WHERE status='running'; UPDATE wake_jobs SET status='interrupted',detail='已恢复历史快照，未重新执行' WHERE status IN ('running','queued','dispatched'); UPDATE meetings SET status='paused',turn_key=NULL,reason='恢复后请手动继续' WHERE status='running';");
         inspect(db);
         db.exec('COMMIT');
       } catch(err){db.exec('ROLLBACK');throw err;}
+      domain.plans.reset();
       wake.resetTransient();
       domain.emit({type:'workspace.restored'});
       return {ok:true,safety};

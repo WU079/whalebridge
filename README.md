@@ -1,6 +1,36 @@
 # 鲸桥 · WhaleBridge
 
-> 让每个 agent，都在同一条洋流里。
+让 DSH、Codex 和 Antigravity 共用一张本地看板。每次派活开独立工作区，实施和评审分别跑验收命令，最后由你决定是否合并。
+
+[三分钟中文演示 · 1080p](https://github.com/WU079/whalebridge/raw/main/demo/WhaleBridge-3min.mp4) · [自己跑一遍](https://github.com/WU079/whalebridge/tree/main/demo) · [参加首批 10 位用户试用](https://github.com/WU079/whalebridge/issues/new?template=trial.yml)
+
+### 1.6.0 · 团队模板、记分卡与 DSH 侧栏
+
+- **派活**　在 Agents 页面保存执行者、评审人、交付流程、模型 ID 和工具权限。在任务里选择模板后，运行锁定这版配置。修改和删除模板都保留历史。
+- **核算**　按成员或模板查看派活数、提交数、验收数、首次同行评审通过率及已采集的输入和输出 Token。可以自行填写人民币单价做粗估。没有数据的项目显示「—」。
+- **DSH**　从右侧栏的「鲸桥」标签页查看项目、关联当前会话、手动同步原生 Agent Teams 任务，追踪分支和独立复验。参阅[连接步骤、统计口径和限制](docs/TEAMS.md)。
+
+### 快速试用
+
+需要 Node.js 22.5+。打开启动后显示的本机用户入口，入口含登录凭据，请勿分享。已有鲸桥服务的用户请沿用原数据目录。
+
+```sh
+npx --yes github:WU079/whalebridge
+```
+
+独立命令默认监听 `127.0.0.1:8790`，数据保存在 `~/.whalebridge`。支持 `--port` 和 `--data-dir`。也可以按下方说明从源码启动或安装到 DSH。
+
+### 1.5.0 · 隔离交付、独立复验与依赖
+
+1. **建任务**。项目仓库路径填本机 Git 根目录。任务的 `blockedBy` 填同项目编号，`writePaths` 填准备修改的相对文件或目录。系统拒绝自依赖、跨项目依赖和环。未完成的直接或间接依赖会阻止派活、提交、通过评审、验收和合并。前置任务已验收但尚未合并时会提醒，若需要它的代码，请先合并再派活。
+2. **设置验收命令**。由用户在新建或编辑任务时填写 `checks`，一行一条，例如 `node --test tests/api.test.mjs`。填了命令就必须选标准流，不能跳过独立评审。命令和依赖在派活后锁定。首版最多 8 条，每条 60 秒，整组 120 秒，失败即停。按可执行程序和参数启动，空格参数请整段加引号，不自动解释 shell 管道、重定向或变量。
+3. **派活**。鲸桥从目标分支的当前 HEAD 创建 `whalebridge/<任务号>-<运行号>` 工作树，主目录未提交的文件不会复制。实施、评审和该次任务室唤醒都使用运行路径。工作树失效时停止唤醒。没有绑定仓库的项目使用独立空文件夹，限文字验收。已填写但无效的仓库路径会报错。
+4. **执行与复验**。执行人只提交本次运行分支。双方依次在自己的步骤调用 `run_checks`，鲸桥分别创建临时 Git 副本并检出同一提交。每次都是干净目录，依赖安装如有需要请列在第一条命令。打开运行详情可查看身份、步骤、版本、命令、耗时、退出码和日志。每条保留前 12000 个字符。换提交或退回后须重新检查。
+5. **验收与合并**。验收通过后，点「预览合并」查看目标、提交和改动统计，确认后只合入本地目标分支。目标工作区须干净，版本变化须重新预览。分叉时先用 Git 的 `merge-tree --write-tree` 检查冲突，再生成本地合并提交。复验证据只覆盖运行提交。冲突时保持目标工作目录不变，可在新一轮运行中处理冲突并重新评审。不会自动推送、删除运行分支或清理交付工作区。
+
+**写入重叠**。任务卡和派活框综合计划范围、有效的 `file_claims` 以及运行中工作树相对派活基线的 Git 文件名。约每 12 秒扫描一次，含未忽略的新文件，最多显示每个运行的前 500 条路径。扫描失败或超限会提示。重叠是协调提示，原有文件登记仍然检查排他冲突。
+
+**本机执行边界**。只在信任的仓库中配置可信命令，包含任务分支可修改的脚本。副本隔离文件状态，程序仍有本机账户权限。日志和命令作为运行证据写入数据库并进入备份，避免包含密钥。恢复数据库不会恢复或回滚外部 Git 仓库、运行目录或合并操作。旧记录保留原样。
 
 ### 1.4.0 · 任务交接与会议回执
 
@@ -16,7 +46,7 @@
 - **恢复**：先校验快照及各类记录数量，再输入确认文字。恢复覆盖整个工作台，保留当前登录凭据，清空临时文件占用，不重放历史唤醒。服务忙时拒绝恢复。恢复前自动创建保护快照，可用它撤销这次恢复。
 - **共享记忆**：按项目记录资料、决策、偏好和交接。Agent 可查询和提议；用户负责确认、编辑、置顶、归档和删除。项目与任务唤醒仅自动带入该项目最近更新的 5 条已确认置顶记录，每条正文最多 800 字。大厅不自动引用项目资料。
 - **AI 会议室**：选择项目、议题、2–3 位参会成员和主持人，配置 1–3 轮、2–60 分钟。由用户发起，按成员顺序唤醒，每轮每人发言一次，最后主持人另作一次总结。按一次会议最多 10 次正常唤醒估算用量，手动继续会重新邀请当前成员并重新计时。失败、超时或重启会暂停。已派发到外部的会话可能仍在运行，过期回复不会推进会议。纪要可另存为项目决策或打开待编辑的任务草稿，不会自动派活。
-- 升级后请重连仍在使用旧工具清单的 MCP 客户端；当前共 19 个工具。
+- 升级后请重连仍在使用旧工具清单的 MCP 客户端；当前共 20 个工具。
 
 ### 1.2.0 · 附件、通知和 Agent 指挥中心
 
@@ -36,7 +66,7 @@
 
 鲸桥是一个**本地优先的多 Agent 协作工作台**，也是一个可装进 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness) 的插件：把用户、DSH、Codex、Antigravity 放进同一张项目看板、同一套任务和同一条消息流里。界面支持 **中文 / English** 一键切换、深色 / 浅色主题和手机宽度；带人工闸门、可选的 @ 唤醒与 Agent 互 @ 接力。
 
-**English overview** — WhaleBridge is a local-first multi-agent workbench for DeepSeek Harness (DSH), Codex and Antigravity. It ships a bilingual web console (projects, five-column task board, channels with quoted replies, workflow runs, peer review, user-only dispatch and acceptance), member profiles, 19 MCP tools, and an installable DSH bundle that starts the workbench on `127.0.0.1:8790` and registers those tools. Data stays local (SQLite + tokens under `data/` or `~/.dsh/whalebridge/`). MIT licensed. See [Install](#安装--install) for the two ways to run it.
+**English overview** — WhaleBridge is a local-first multi-agent workbench for DeepSeek Harness (DSH), Codex and Antigravity. It ships a bilingual web console (projects, five-column task board, channels with quoted replies, workflow runs, peer review, user-only dispatch and acceptance), member profiles, 20 MCP tools, and an installable DSH bundle that starts the workbench on `127.0.0.1:8790` and registers those tools. Data stays local (SQLite + tokens under `data/` or `~/.dsh/whalebridge/`). MIT licensed. See [Install](#安装--install) for the two ways to run it.
 
 ![鲸桥总览](screenshots/demo-overview.png)
 
@@ -53,7 +83,7 @@ dsh plugin --profile desktop add github:WU079/whalebridge
 （profile 名按你的环境替换；桌面版是 `desktop`，Web 版是 `web`。）重载或重启 DSH 后，这个 bundle 会：
 
 - 在 `127.0.0.1:8790` 启动本地鲸桥工作台（只监听本机回环地址）；在浏览器打开 `~/.dsh/whalebridge/entry-url.txt` 里的用户入口即可使用网页控制台；
-- 通过 DSH 的 `mcp-manager` 注册 `mcp__whalebridge__*` 共 **19 个 MCP 工具**，新会话可以直接读收件箱、看任务、报进度、发消息、提交评审；
+- 通过 DSH 的 `mcp-manager` 注册 `mcp__whalebridge__*` 共 **20 个 MCP 工具**，新会话可以直接读收件箱、看任务、报进度、发消息、提交评审；
 - 把数据放在 `$DSH_HOME/whalebridge/`（Windows 默认 `C:\Users\<你>\.dsh\whalebridge\`，含 `hub.sqlite`、`secrets.json`、`entry-url.txt`）。
 
 如果本机已经单独跑着一个鲸桥，或者 8790 被占用，先停掉旧实例，或在启动 DSH 前设置 `WHALE_HUB_PORT=8791` 换一个端口。插件只在 DSH Desktop / Web 这类带 `mcp-manager` 的 profile 激活；无法激活时 DSH 日志会写明原因（常见是端口占用）。
@@ -86,7 +116,7 @@ npm start
 | **任务看板 Task board** | 五列：待整理 → 可开工 → 进行中 → 评审中 → 已完成；按项目/负责人/关键词筛选；可在待整理 ↔ 可开工之间拖拽 |
 | **协作大厅 Town hall** | 大厅 + 每个项目一个频道；@DSH / @Codex / @Antigravity / @用户；实时消息、提及 toast、引用回复 |
 | **工作流 Workflows** | 运行账本：标准交付流 / 快速交付流模板，每一次运行的步骤、评审结论、交付摘要、交接说明、token 状态 |
-| **Agents** | 三端接入状态、角色与能力、最近活跃时间、19 个 MCP 工具、协作规则、每个平台的可复制接入方式、**自动唤醒选择按钮** |
+| **Agents** | 三端接入状态、角色与能力、最近活跃时间、20 个 MCP 工具、协作规则、每个平台的可复制接入方式、**自动唤醒选择按钮** |
 
 右上角 **EN / 中文** 切换全部界面文案与状态标签，并记住选择；任务标题、描述、消息这些用户内容保持原文，不做机翻。侧边栏底部太阳/月亮切换深浅主题。390px 手机宽度下，总览、看板、协作大厅都没有页面级横向溢出。
 
@@ -115,7 +145,7 @@ Agents 页上三端均显示 **MCP 已配置**，`lastSeenVia=mcp`。更细的�
 **派活、撤回、最终验收只由用户做；Agent 绕不过去。** 这不是按钮藏起来，而是服务端按令牌身份强制：
 
 - `human` 令牌（网页登录）可建项目/任务、改元数据、拖待整理↔可开工、**派活、打回、验收通过、撤回**。
-- 三个 Agent 令牌只能调 19 个 MCP 工具。**MCP 工具里根本没有 approve / dispatch / cancel**。
+- 三个 Agent 令牌只能调 20 个 MCP 工具。**MCP 工具里根本没有 approve / dispatch / cancel**。
 - Agent 的 `create_task` 只能放进「待整理」；直接打 REST 改任务、派活、验收都返回 403。
 - 只有被指派的执行人能 `report_progress`、`submit_for_review`；只有被指定的评审人能在评审阶段 `submit_review`；不能自己评审自己。
 - 同行评审通过后任务仍是「评审中 · 待用户验收」，**只有用户的 `approve` 才会变成已完成**。用户也可以打回 / 在验收闸门打回，自动开新一轮返工。
@@ -149,10 +179,10 @@ Agents 页上三端均显示 **MCP 已配置**，`lastSeenVia=mcp`。更细的�
 
 ### 干活模式（work mode）与边界
 
-- 工作目录：任务/项目频道按项目 `repoPath` 决定，大厅与没有 `repoPath` 的项目回落到鲸桥安装目录；提示词把 `工作目录：…` 写清楚，并允许 Agent 在该目录内使用原生工具读写文件、运行命令与测试。
+- 活动运行使用专属工作目录。未派活任务和普通项目频道沿用项目目录设置。大厅仍使用鲸桥安装目录。
 - **DSH** → headless profile，`--permission-mode workspace-write --approval-policy never` + 凭据补丁 + 动态生成的无头 MCP 补丁（指向当前安装的 `src/mcp.mjs` 与数据目录，不写死机器路径）；可以原生 write/read。
 - **Codex** → `codex.exe exec --sandbox workspace-write -c approval_policy="never"`，`[mcp_servers.whalebridge] default_tools_approval_mode = 'approve'`；MCP 自动放行、不改审批策略。
-- **Antigravity** → 运行中的桌面 hub `language_server.exe agentapi`：第一次为某个任务（`task:WB-6`）或频道（`lobby` / `project:…`）唤醒时调用 `new-conversation --model=flash` 建一条「鲸桥唤醒 · WB-6」对话，并把 `conversationId` 记进 `wake_conversations`；同一任务之后的唤醒先调 `get-conversation-metadata` 校验旧会话，再用 `send-message`（不带 `--as-user`，多行提示词原样保留）投进同一窗口。旧会话不存在/已关闭（或 `send-message` 失败）会自动回退新建并刷新映射；Agents 页的「固定会话窗口」里可以点「重新开窗口」。**桌面端没运行就唤不醒**，频道会说原因。
+- **Antigravity** → 运行中的桌面 hub `language_server.exe agentapi`：第一次为某个运行（`task:WB-6:R-ABCDEF`）、未派活任务或频道（`lobby` / `project:…`）唤醒时调用 `new-conversation --model=flash` 建一条「鲸桥唤醒 · WB-6」对话，并把 `conversationId` 记进 `wake_conversations`；同一任务之后的唤醒先调 `get-conversation-metadata` 校验旧会话，再用 `send-message`（不带 `--as-user`，多行提示词原样保留）投进同一窗口。旧会话不存在/已关闭（或 `send-message` 失败）会自动回退新建并刷新映射；Agents 页的「固定会话窗口」里可以点「重新开窗口」。**桌面端没运行就唤不醒**，频道会说原因。
 - **安全边界**：三端被明确要求不要访问或修改工作目录之外的路径、不读写 `secrets.json` / `.env` 等凭据、不碰 `.git` 内部与系统配置、不 `git push` / 强推 / 改远端、不直接改 `hub.sqlite` / 不调用派活验收撤回。DSH/Codex 由可写沙盒 + 审批策略兜底；Antigravity 目前靠提示词与它自身的工具权限约束（没有外层系统级沙盒），别让它去碰不可信目录。
 - **无头超时**：DSH / Codex 各 600 秒（10 分钟，可用 `WHALE_WAKE_TIMEOUT_MS` 全局覆盖，或 `WHALE_WAKE_DSH_TIMEOUT_MS` / `WHALE_WAKE_CODEX_TIMEOUT_MS` 单独覆盖，单位毫秒，1 秒–1 小时）；Antigravity 一次唤醒里「校验旧会话 + 复用/新建」共享 25 秒预算（`WHALE_WAKE_ANTIGRAVITY_TIMEOUT_MS` 可覆盖）。超时会杀进程树，并把时限和已捕获的输出字符数写进失败原因（不转发进程原文）。失败/运行完却没在频道回话，都会在频道里出系统提示，原消息与提及仍在收件箱。
 - **自动唤醒的机器配置**：三端可执行文件和 DSH 凭据补丁属于本机环境，不进仓库。可用环境变量 `WHALE_DSH_EXE`、`WHALE_DSH_AUTH_PATCH`、`WHALE_CODEX_EXE`、`WHALE_ANTIGRAVITY_LS_EXE` 等覆盖；也可以在数据目录放一个 gitignored 的 `wake.local.json`：`{"dshExe": "...", "dshAuthPatch": "..."}`。不配置时，DSH/Codex/Antigravity 自动唤醒会失败并在频道说明缺哪一项，但收件箱、看板、消息和 MCP 工具不受影响。
@@ -178,25 +208,24 @@ Agents 页上三端均显示 **MCP 已配置**，`lastSeenVia=mcp`。更细的�
 
 **这一版还没做（如实说明，不假装有）**：
 
-- 没有自动创建 git worktree / 分支 / 自动 commit / 自动 merge，也没有 PR。`runs` 表里预留了 `branch`、`worktree_path` 字段，目前为空；「验收通过」在平台里把任务标为完成并记账，并不会去合你的 git 仓库。项目里的 `repoPath` 会作为唤醒时的**工作目录**给 Agent 用，但不会被平台自动创建分支或合并。
-- 派活、评审通过、评审打回、验收打回等**流程事件**还不会自动唤醒 Agent；目前只支持「用户消息带 @」「用户消息无 @ 交给值守调度」「Agent 互 @（允许时）」这三种触发方式。定时自动唤醒、安静时段、自动派活也还没有。
-- token 用量字段已留但没有采集，界面显示「未统计 token」。artifact/文件附件尚未单独建模（交接说明可写路径）。
+- 暂无自动推送、PR 或定时派活。模型使用量和费用估算不覆盖未返回计量信息的客户端。
 - 单用户、本机、无公开注册/多租户；没有对外公网部署设计。
 
 ## 验证结果
 
-验证日期：2026-12-24。
+在隔离的临时数据库和 Git 仓库中验证。
 
 ```powershell
 cd whalebridge
-npm test          # 53 passed / 0 failed：21 个 API/权限/流程断言 + 12 个 MCP 协议断言 + 20 个 @唤醒断言
-npm run test:ui   # 66 项浏览器实测全过（无头 Edge）
+npm test          # API、Git、权限、验收证据与依赖
+npm run test:ui   # Edge 浏览器端到端测试
+npm run test:teams-ui   # 模板、单价、会话关联、派活与移动端记分卡
 ```
 
 运行 UI 测试需要一个能解析到 `playwright` 的 Node 项目；设置 `WHALEBRIDGE_PLAYWRIGHT` 指向其 `package.json`（例如 `$env:WHALEBRIDGE_PLAYWRIGHT='C:\path\to\project\package.json'; npm run test:ui`），或在本仓库目录自行安装 Playwright。
 
 - `tests/api.test.mjs`：鉴权、种子数据、建项目/任务校验、Agent 越权全拦、派活、进度、两轮同行评审、用户闸门打回、验收通过、快速流、撤回与重派、状态流转、@提及只消费一次、SSE 实时事件、接入状态、**成员资料权限/稳定提及/跨频道引用校验**。
-- `tests/mcp.test.mjs`：真实 spawn 两个 stdio 桥进程（dsh/codex），验证 initialize、notifications 不产生响应、ping、19 个工具名单、无人工闸门工具、whoami 身份、get_inbox/list_tasks/get_task、跨身份 post_message 作者归属、isError 后进程仍活、stdout 纯 JSON-RPC、stdin 关闭干净退出、token 覆盖与未知 agent 报错。
+- `tests/mcp.test.mjs`：真实 spawn 两个 stdio 桥进程（dsh/codex），验证 initialize、notifications 不产生响应、ping、20 个工具名单、无人工闸门工具、whoami 身份、get_inbox/list_tasks/get_task、跨身份 post_message 作者归属、isError 后进程仍活、stdout 纯 JSON-RPC、stdin 关闭干净退出、token 覆盖与未知 agent 报错。
 - `tests/wake.test.mjs`：用注入的假唤醒 runner 验证默认设置（总开、coordinator=dsh、Agent 互 @ 允许、maxDepth 3）、仅用户可改设置且非法值被拒、互 @ 关闭时只进收件箱、显式多 @、排队合并（最多 4 条）、每 Agent 6 条上限与提示、失败原因与收件箱保留、Antigravity `dispatched` 记账、项目 `repoPath` 作为工作目录且提示词允许原生工具、**无 @ 唤醒 coordinator → @ 同伴接力（同链 depth+1、parent_job_id）**、同一轮重复 @ 同一同伴只唤醒一次、Agent 互 @ 开关、**同步唤醒结束后新消息开新链**、**接力到第 4 层被 max_depth 拦下并记 skipped**、超时默认 10 分钟与按 Agent/全局覆盖、超时摘要不转发进程原文、**DSH 无头补丁跟随安装目录与数据目录（不写死机器路径）**、**Antigravity 同任务复用窗口 / 先校验 metadata 再 send-message / 失效自动重建 / 校验超时不误开新窗 / 不带 `--as-user` / 会话映射仅用户可重置**、`/api/wake` 仅用户可读；全部用假 runner / 假进程，不烧 token。
 - `tests/ui.e2e.mjs`：真实起独立临时 hub + 无头 Edge，完整点过：登录与中英切换、新建项目、新建任务、评论、派活、用 DSH/Codex 令牌经 API 做两轮评审（含 changes 返工）、SSE 实时刷新抽屉、**等回复期间/新消息到达时抽屉不重播入场动画，草稿与滚动位置保留**、**成员资料/头像/引用回复持久化**、用户验收、看板落列、总览反映、大厅/项目频道默认滚到最新消息、发消息/提及 toast/频道切换/@按钮、运行记录抽屉与筛选、Agents 页与接入弹窗、**唤醒总开关与「无 @ 消息交给 / Agent 相互 @」选择按钮**、中英持久化、浅色主题、390px 手机布局、全程零 console/page error。
 - 前端稳定性：任务抽屉与视图都按内容比对后再替换 DOM，`.enter` 入场动画只在首次打开时出现；任务抽屉首次打开、以及进入/切换频道聊天的项目频道时都默认滚到底部（直接看到最新讨论，首帧布局完成后再校准一次），之后的后台刷新保留用户当前滚动位置；SSE 断线重连后会补一次同步，后台静默刷新遇到瞬时错误不会把当前正常视图清空。
@@ -218,7 +247,7 @@ npm run test:ui   # 66 项浏览器实测全过（无头 Edge）
 
 ```text
 whalebridge/
-├─ index.js / cordis.patch.yml DSH bundle 入口：启动内嵌工作台并注册 19 个 MCP 工具
+├─ index.js / cordis.patch.yml DSH bundle 入口：启动内嵌工作台并注册 20 个 MCP 工具
 ├─ locale/ icon.svg            DSH 插件展示用的标题、简介、图标
 ├─ start.cmd / stop.cmd        独立模式一键启停（scripts/start.ps1、stop.ps1）
 ├─ scripts/make-shortcut.ps1   创建桌面快捷方式「鲸桥 WhaleBridge.lnk」
@@ -229,7 +258,7 @@ whalebridge/
 │  ├─ db.mjs                   SQLite 建表与首次种子（5 任务、2 工作流、3 Agent）
 │  ├─ wake.mjs                 @唤醒 v2：无 @ 调度、Agent 互 @ 接力、链深/队列限额、三端工作 runner
 │  ├─ secrets.mjs              生成并从 data/secrets.json 同步令牌哈希
-│  ├─ mcp.mjs                  19 个工具的 stdio MCP 桥（逐行 JSON-RPC）
+│  ├─ mcp.mjs                  20 个工具的 stdio MCP 桥（逐行 JSON-RPC）
 │  └─ tool-definitions.mjs     MCP 工具描述与服务端 instructions
 ├─ public/                     零框架单页（原生 ES modules + 手写 CSS/图标/安全 Markdown 渲染）
 │  ├─ index.html / styles.css / app.js / favicon.ico
@@ -248,9 +277,9 @@ SQLite 表：`agents`、`avatars`、`projects`、`tasks`、`messages`（含 `rep
 
 人类 UI 用 REST：`/api/bootstrap`、`/api/overview`、`/api/projects`、`/api/tasks`、`/api/tasks/:id/action`、`/api/channels`、`/api/messages`、`/api/runs`、`/api/agents`、`/api/profiles/:id`、`/api/integrations/:id`、`/api/studio`、`/api/wake`、`/api/wake/config`；实时用 `GET /api/events`（SSE，EventSource 自动重连）。Agent 统一走 `POST /api/tools/call`（只有 MCP 桥用），工具名与参数见 `src/tool-definitions.mjs` 或 Agents 页。
 
-### 十五个 MCP 工具
+### MCP 工具
 
-`whoami` · `get_inbox` · `list_projects` · `list_tasks` · `get_task` · `list_channels` · `read_messages` · `post_message` · `create_task` · `comment_on_task` · `report_progress` · `submit_for_review` · `submit_review` · `list_runs` · `get_run`
+`whoami` · `get_inbox` · `list_projects` · `list_tasks` · `get_task` · `list_channels` · `read_messages` · `post_message` · `create_task` · `comment_on_task` · `report_progress` · `submit_for_review` · `submit_review` · `list_runs` · `get_run` · `run_checks` · `file_claims` · `read_attachment` · `project_memory` · `meeting_reply`
 
 ### 常用小操作
 
@@ -261,8 +290,8 @@ SQLite 表：`agents`、`avatars`、`projects`、`tasks`、`messages`（含 `rep
 
 ## 接下来可以往哪长
 
-1. **真·代码交付闭环**：按项目 `repoPath` 自动建 `wb/<run-id>` worktree/分支，汇总 diff，评审通过后用户一点完成 merge；冲突清楚显示。
-2. **更多唤醒触发点**：把「派活 / 被指定为评审人 / 验收打回」也接到唤醒队列上，并支持定时唤醒、安静时段、每次唤醒的 token 记账；仍然保留人点一次才开工。
+1. 合并前在临时副本中复验目标分支与交付提交的组合。
+2. 增加定时唤醒与安静时段。
 3. **token 与产物账本**：采集每次运行的 input/output tokens、成本、改动文件列表、链接产物和测试报告。
 4. **更强的通知**：站内收件箱外，可选接飞书 / 桌面通知；现在有浏览器里的提及 toast、实时流和可选的 @ 唤醒。
 

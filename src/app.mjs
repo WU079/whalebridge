@@ -1,4 +1,6 @@
 import {beforeUpgrade,createBackups} from './backups.mjs';
+import {randomBytes} from 'node:crypto';
+import {createDsh} from './dsh.mjs';
 import {createWorkspace} from './workspace.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -12,7 +14,7 @@ import { createWakeManager } from './wake.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
-const VERSION = '1.4.0';
+const VERSION = '1.6.0';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -84,11 +86,14 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
   fs.mkdirSync(dataAbs, { recursive: true });
   beforeUpgrade(dataAbs);
   const db = openDatabase(path.join(dataAbs, 'hub.sqlite'));
-  if (seed) seedStarterContent(db, { projectRoot: ROOT });
+  if (seed) seedStarterContent(db, { projectRoot: fs.existsSync(path.join(ROOT,'.git'))?ROOT:null });
   const secrets = ensureSecrets(dataAbs, db);
-  const domain = createDomain(db, { projectRoot: ROOT });
+  const domain = createDomain(db, { projectRoot: ROOT, dataDir:dataAbs });
   const wake = createWakeManager({ db, domain, projectRoot: ROOT, runner: wakeRunner, dataDir: dataAbs });
   const backups=createBackups(db,dataAbs,domain,wake);
+  const dsh=createDsh(db,domain);
+  // A rotating capability for just the sidebar. Never share an owner login with the host.
+  let sidebarKey=null,sidebarExpires=0;
   const workspace=createWorkspace(db,domain,wake);
   domain.setWorkspace(workspace);
   wake.setWorkspace(workspace);
@@ -172,6 +177,27 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
       return;
     }
 
+    const sidebar=segs.length===2&&segs[1]==='dsh';
+    if(sidebar){
+      const origin=req.headers.origin;
+      if(origin && origin!=='http://'+req.headers.host){
+        if(!/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/.test(origin))
+          throw new HubError('仅支持本机 DSH 客户端。',403,'origin');
+        res.setHeader('Vary','Origin');
+        res.setHeader('Access-Control-Allow-Origin',origin);
+        res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type');
+        res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Private-Network','true');
+        if(method==='OPTIONS'){res.writeHead(204);res.end();return;}
+        if(!sidebarKey||Date.now()>=sidebarExpires||req.headers.authorization!=='Bearer '+sidebarKey)
+          throw new HubError('请从鲸桥重新复制侧栏连接码。',401,'unauthorized');
+      }
+      if(sidebarKey&&Date.now()<sidebarExpires&&req.headers.authorization==='Bearer '+sidebarKey){
+        if(method==='GET')return sendJson(res,200,dsh.read(Object.fromEntries(url.searchParams)));
+        if(method==='POST')return sendJson(res,200,dsh.write(domain.actorRow('human'),await readJsonBody(req,1000000)));
+      }
+    }
+
     const actorRow = authenticate(req, url);
     const actor = domain.actorOut(actorRow);
     const actorId = actorRow.id;
@@ -183,7 +209,7 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
 
     if (segs[1] === 'tools' && segs[2] === 'call' && method === 'POST') {
       const body = await readJsonBody(req,14500000);
-      const result = domain.callTool(actor, String(body.name || ''), body.arguments ?? body.args ?? {});
+      const result = await domain.callTool(actor, String(body.name || ''), body.arguments ?? body.args ?? {});
       sendJson(res, 200, { ok: true, result });
       return;
     }
@@ -192,6 +218,20 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
       throw new HubError('这个接口只给工作台界面（用户）用；Agent 请调用 MCP 工具或 POST /api/tools/call。', 403, 'human_only');
     }
     const human = actor;
+    if(segs[1]==='dsh-key'&&segs.length===2&&method==='POST'){
+      const {revoke}=await readJsonBody(req);
+      sidebarKey=revoke?null:randomBytes(32).toString('base64url');
+      sidebarExpires=revoke?0:Date.now()+8*60*60*1000;
+      return sendJson(res,200,{key:sidebarKey,expires:sidebarExpires});
+    }
+    if(sidebar){
+      if(method==='GET') return sendJson(res,200,await dsh.read(Object.fromEntries(url.searchParams)));
+      if(method==='POST') return sendJson(res,200,await dsh.write(human,await readJsonBody(req,1000000)));
+    }
+    if(segs[1]==='teams' && segs.length===2){
+      if(method==='GET') return sendJson(res,200,domain.teams.view(human));
+      if(method==='POST') return sendJson(res,200,domain.teams.save(human,await readJsonBody(req)));
+    }
     if(segs[1]==='backups'){
       if(method==='GET' && segs.length===2) return sendJson(res,200,backups.state());
       if(method==='GET' && segs[2]==='preview') return sendJson(res,200,backups.preview(url.searchParams.get('name')));
@@ -419,6 +459,10 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
         sendJson(res, 200, { runs: domain.listRuns({ offset:sp.get('offset'), taskId: sp.get('taskId') || undefined, projectId: sp.get('projectId') || undefined, status: sp.get('status') || undefined, limit: Number(sp.get('limit')) || 100 }) });
         return;
       }
+      if(segs.length===4 && segs[3]==='merge' && ['GET','POST'].includes(method)){
+        const result=method==='GET'?domain.previewMerge(human,segs[2]):domain.mergeRun(human,segs[2],await readJsonBody(req));
+        return sendJson(res,200,result);
+      }
       if (segs.length === 3 && method === 'GET') {
         const row = domain.db.prepare('SELECT * FROM runs WHERE id = ?').get(segs[2]);
         if (!row) throw new HubError('找不到这条运行记录。', 404, 'not_found');
@@ -453,7 +497,7 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
   });
 
   let boundInfo = null;
-  let claimTimer;
+  let claimTimer,scanTimer;
   async function start() {
     if (boundInfo) return boundInfo;
     await new Promise((resolve, reject) => {
@@ -469,6 +513,10 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
     try { fs.writeFileSync(path.join(dataAbs, 'server.json'), JSON.stringify(boundInfo, null, 2) + '\n'); } catch { /* non-fatal */ }
     claimTimer=setInterval(domain.claims.tick,15000);
     claimTimer.unref();
+    const scan=()=>domain.plans.scan().catch(e=>console.warn('Git scan failed',e.message));
+    scanTimer=setInterval(scan,12000);
+    scanTimer.unref();
+    scan();
     workspace.start();
     wake.recover();
     await backups.start();
@@ -477,7 +525,10 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
 
   async function close() {
     clearInterval(claimTimer);
+    clearInterval(scanTimer);
+    await domain.plans.close();
     workspace.close();
+    await domain.checks.close();
     await backups.close();
     try { await wake.close(); } catch { /* ignore */ }
     for (const client of [...sseClientSet]) { try { client.end(); } catch { /* ignore */ } }

@@ -15,6 +15,7 @@ async function fixture(t, runner, enabled=true) {
       wakeRunner:runner || (async()=>({status:'done'}))});
     await hub.start();
     const d=hub.domain;
+    hub.db.exec("UPDATE projects SET repo_path=NULL WHERE id='whalebridge'");
     return {hub,d,user:d.actorRow('human'),worker:d.actorRow('dsh'),reviewer:d.actorRow('codex'),
       id:hub.db.prepare("SELECT id FROM tasks WHERE status='ready' LIMIT 1").get().id,open};
   }

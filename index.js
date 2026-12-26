@@ -1,5 +1,5 @@
 // DSH bundle entry for WhaleBridge (鲸桥).
-// Starts a local, loopback-only WhaleBridge hub and registers its 19 MCP tools
+// Starts a local, loopback-only WhaleBridge hub and registers its MCP tools
 // through the Host mcpManager. Everything stays on this machine.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -31,6 +31,7 @@ export async function apply(ctx, rawConfig = {}) {
     hub = await createHub({ dataDir, port, host });
     try {
       hubUrl = (await hub.start()).url;
+      fs.writeFileSync(path.join(dataDir,'entry-url.txt'),hubUrl+'/?key='+hub.secrets.humanToken+'\n',{mode:0o600});
     } catch (err) {
       try { await hub.close(); } catch { /* ignore */ }
       const reason = err?.code === 'EADDRINUSE'
@@ -54,7 +55,7 @@ export async function apply(ctx, rawConfig = {}) {
         WHALE_HUB_DATA: dataDir,
       },
       cwd: import.meta.dirname,
-      toolCallTimeoutMs: 25000,
+      toolCallTimeoutMs: 180000,
       failOnStartupError: false,
     });
   } catch (err) {

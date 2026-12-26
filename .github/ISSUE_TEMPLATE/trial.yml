@@ -1,0 +1,33 @@
+name: 鲸桥试用反馈 / Trial feedback
+description: 第一次使用鲸桥的体验 / Tell us about your first run
+title: "[Trial] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这是公开反馈。请勿粘贴入口链接、连接码、令牌、私有代码或原始日志。
+        This report is public. Omit sign-in links, pairing codes, secrets, private code and raw logs.
+  - type: input
+    id: setup
+    attributes:
+      label: 操作系统、安装方式和客户端 / OS, installation method and clients
+      placeholder: Windows · DSH Web · Codex
+    validations:
+      required: true
+  - type: dropdown
+    id: milestone
+    attributes:
+      label: 这次走到哪一步 / How far did you get?
+      options:
+        - 安装或打开工作台 / Install or launch
+        - 派出任务 / Dispatch
+        - 提交或复验 / Submit or verify
+        - 验收或合并 / Accept or merge
+    validations:
+      required: true
+  - type: textarea
+    id: feedback
+    attributes:
+      label: 做了什么任务，最想改进哪一步 / Task and biggest friction
+    validations:
+      required: true

@@ -1,8 +1,9 @@
+import {installDshSchema} from './dsh.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const SCHEMA_VERSION = '9';
+export const SCHEMA_VERSION = '11';
 
 export const ACTORS = [
   {
@@ -255,6 +256,18 @@ function migrate(db) {
       PRIMARY KEY(meeting_id,seq)
     );
   `);
+  installDshSchema(db);
+  db.exec(`CREATE TABLE IF NOT EXISTS team_templates(
+    id TEXT PRIMARY KEY,name TEXT NOT NULL,config TEXT NOT NULL,revision INTEGER NOT NULL,updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS team_usage(
+      run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,step_id INTEGER NOT NULL REFERENCES run_steps(id) ON DELETE CASCADE,
+      agent_id TEXT NOT NULL,source TEXT NOT NULL,record_id TEXT NOT NULL,model TEXT,tokens_in INTEGER NOT NULL,
+      tokens_out INTEGER NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(run_id,step_id,source,record_id));`);
+  db.exec(`CREATE TABLE IF NOT EXISTS check_runs(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    step_id INTEGER NOT NULL REFERENCES run_steps(id), actor_id TEXT NOT NULL, role TEXT NOT NULL,
+    sha TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT, status TEXT NOT NULL, results TEXT NOT NULL DEFAULT '[]');
+    CREATE INDEX IF NOT EXISTS idx_checks_step ON check_runs(run_id,step_id,id);`);
   db.exec(`CREATE TABLE IF NOT EXISTS file_claims(
     id INTEGER PRIMARY KEY AUTOINCREMENT, file_key TEXT UNIQUE NOT NULL, relative_path TEXT NOT NULL,
     actor_id TEXT NOT NULL REFERENCES agents(id), project_id TEXT REFERENCES projects(id),
@@ -266,7 +279,7 @@ function migrate(db) {
     id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     name TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL);
     CREATE INDEX IF NOT EXISTS attachments_message ON attachments(message_id);`);
-  for (const [table,column] of [['run_steps','delivery'],['meeting_turns','invited_at'],['meeting_turns','via']]) {
+  for (const [table,column] of [['runs','team_snapshot'],['tasks','plan'],['runs','isolation'],['runs','submitted_sha'],['runs','merged_sha'],['runs','checks'],['run_steps','delivery'],['meeting_turns','invited_at'],['meeting_turns','via']]) {
     if (!db.prepare('PRAGMA table_info('+table+')').all().some(c=>c.name===column))
       db.exec('ALTER TABLE '+table+' ADD COLUMN '+column+' TEXT');
   }

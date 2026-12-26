@@ -1,4 +1,8 @@
 import { attachmentStore, decodeFiles } from './attachments.mjs';
+import {createTeams} from './teams.mjs';
+import {createChecks} from './checks.mjs';
+import {planning} from './plan.mjs';
+import {createTree,releaseTree,verifyTree,preview,merge} from './worktrees.mjs';
 import {createClaims} from './claims.mjs';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -69,12 +73,15 @@ function dateOnly(value) {
   return value;
 }
 
-export function createDomain(db, { projectRoot = null, onMention = null } = {}) {
+export function createDomain(db, { projectRoot = null, dataDir, onMention = null } = {}) {
   const attachments = attachmentStore(db);
   const emitter = new EventEmitter();
   emitter.setMaxListeners(100);
   let pendingEvents = null;
   const emit = event => pendingEvents ? pendingEvents.push(event) : emitter.emit('change', event);
+  const teams=createTeams(db,emit);
+  const checks=createChecks(db,emit);
+  const plans=planning(db,projectRoot,emit);
   const claims=createClaims(db,projectRoot,emit);
   let workflowHook = null, workspace;
 
@@ -162,7 +169,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return { id: row.id, key: row.key, name: row.name, color: row.color, repoPath: row.repo_path || null };
   }
 
-  function runOut(row, { includeTask = true } = {}) {
+  function runOut(row, { includeTask = true, logs=false } = {}) {
     if (!row) return null;
     const steps = db.prepare('SELECT * FROM run_steps WHERE run_id = ? ORDER BY position ASC').all(row.id).map((s) => ({
       id: s.id, position: s.position, key: s.key, name: s.name, kind: s.kind,
@@ -176,6 +183,11 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return {
       id: row.id, taskId: row.task_id, projectId: row.project_id, workflowId: row.workflow_id,
       workflowName: row.workflow_name, status: row.status, statusLabel: RUN_STATUS_LABELS[row.status] || row.status,
+      checks:parseJson(row.checks,[]), evidence:row.checks?checks.history(row.id,logs):[],
+      team:parseJson(row.team_snapshot,null),
+      metered:Boolean(db.prepare('SELECT 1 FROM team_usage WHERE run_id=? LIMIT 1').get(row.id)),
+      usage:db.prepare('SELECT agent_id agentId,step_id stepId,model,source,tokens_in tokensIn,tokens_out tokensOut FROM team_usage WHERE run_id=? ORDER BY rowid').all(row.id),
+      isolation:parseJson(row.isolation,null), submittedSha:row.submitted_sha, mergedSha:row.merged_sha,
       branch: row.branch || null, worktreePath: row.worktree_path || null,
       summary: row.summary || '', handoff: row.handoff || '',
       tokensIn: row.tokens_in, tokensOut: row.tokens_out, tokensTotal: row.tokens_in + row.tokens_out,
@@ -265,6 +277,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
       createdBy: row.created_by, createdAt: row.created_at, updatedAt: row.updated_at,
       startedAt: row.started_at || null, completedAt: row.completed_at || null,
       activeRunId: row.active_run_id || null, activeRun,
+      ...plans.describe(row),
       next: nextAction(row,activeRun), commentCount, lastMessageAt: lastMsg?.created_at || null,
       project: p ? { id: p.id, key: p.key, name: p.name, color: p.color } : null,
     };
@@ -488,6 +501,8 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     }
     if (patch.repoPath !== undefined) {
       const v = text(patch.repoPath, '仓库路径', { max: 400, fallback: '' }) || null;
+      if(v!==p.repo_path && db.prepare("SELECT 1 FROM runs WHERE project_id=? AND status IN ('running','awaiting_human')").get(p.id))
+        throw new HubError('项目有运行中的任务，请先收尾再切换仓库。',409);
       fields.push('repo_path = ?'); params.push(v);
     }
     if (patch.status !== undefined) {
@@ -546,7 +561,8 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return { task, messages, runs, history:handoffHistory(id) };
   }
 
-  function createTask(actor, input = {}) {
+  const createTask=transition(createTaskImpl);
+  function createTaskImpl(actor, input = {}) {
     if (!actor || actor.kind === 'system') throw new HubError('需要成员身份才能创建任务。', 401, 'unauthorized');
     const p = projectRow(text(input.projectId, 'projectId', { max: 80, required: true }));
     if (!p) throw new HubError('找不到这个项目。', 404, 'not_found');
@@ -564,22 +580,15 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     const reviewer = requireAgentRef(input.reviewer, 'reviewer', { optional: true });
     if (assignee && reviewer && assignee === reviewer) throw new HubError('负责人和评审人不能是同一个 Agent。', 400, 'validation_error');
     const now = iso();
-    let id;
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const fresh = projectRow(p.id);
-      const seq = fresh.next_task_no;
-      id = `${fresh.key}-${seq}`;
+    const seq = p.next_task_no;
+    const id = `${p.key}-${seq}`;
       db.prepare('UPDATE projects SET next_task_no = ?, updated_at = ? WHERE id = ?').run(seq + 1, now, p.id);
       db.prepare(`
         INSERT INTO tasks (id, seq, project_id, title, description, acceptance, status, priority, assignee, reviewer, labels, progress, due_date, created_by, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
       `).run(id, seq, p.id, title, description, acceptance, status, priority, assignee, reviewer, JSON.stringify(labels), dueDate, actor.id, now, now);
-      db.exec('COMMIT');
-    } catch (err) {
-      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
-      throw err;
-    }
+      const plan=plans.normalize(taskRow(id),input,actor);
+      db.prepare('UPDATE tasks SET plan=? WHERE id=?').run(plan,id);
     const task = taskOut(taskRow(id));
     insertMessage({
       channel: `task:${id}`, authorId: 'system', kind: 'system', taskId: id,
@@ -600,6 +609,10 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     const sets = [];
     const params = [];
     let changed = false;
+    if(['checks','blockedBy','writePaths'].some(key=>patch[key]!==undefined)){
+      const plan=plans.normalize(row,patch,actor);
+      if(plan!==row.plan){sets.push('plan = ?');params.push(plan);changed=true;}
+    }
     if (patch.title !== undefined) { const v = text(patch.title, '标题', { max: 200, required: true }); if (v !== row.title) { sets.push('title = ?'); params.push(v); changed = true; } }
     if (patch.description !== undefined) { const v = text(patch.description, '描述', { max: 12000, fallback: '' }); if (v !== row.description) { sets.push('description = ?'); params.push(v); changed = true; } }
     if (patch.acceptance !== undefined) { const v = text(patch.acceptance, '验收标准', { max: 8000, fallback: '' }); if (v !== row.acceptance) { sets.push('acceptance = ?'); params.push(v); changed = true; } }
@@ -610,6 +623,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     if (patch.labels !== undefined) { const v = normalizeLabels(patch.labels); const s = JSON.stringify(v); if (s !== row.labels) { sets.push('labels = ?'); params.push(s); changed = true; } }
     if (patch.dueDate !== undefined) { const v = dateOnly(patch.dueDate); if (v !== row.due_date) { sets.push('due_date = ?'); params.push(v); changed = true; } }
     if (patch.reviewer !== undefined) {
+      if(['in_progress','review'].includes(row.status))throw new HubError('运行中的评审人已锁定，请撤回后重派。',409);
       const v = requireAgentRef(patch.reviewer, 'reviewer', { optional: true });
       if (v === row.assignee) throw new HubError('负责人和评审人不能是同一个 Agent。', 400, 'validation_error');
       if (v !== row.reviewer) { sets.push('reviewer = ?'); params.push(v); changed = true; }
@@ -638,6 +652,10 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
       throw new HubError('通过看板只能移到「待整理」「可开工」或直接标成「已完成」；开工、评审、验收要走流程动作。', 400, 'invalid_transition');
     }
     if (row.status === status) return taskOut(row);
+    if(status==='done'){
+      plans.ready(row);
+      if(plans.parse(row).checks.length) throw new HubError('配置了验收命令，请派活并通过复验后验收。',409);
+    }
     if ((row.status === 'in_progress' || row.status === 'review') && row.active_run_id) {
       const run = runRow(row.active_run_id);
       if (run && ['running', 'awaiting_human'].includes(run.status)) {
@@ -691,15 +709,49 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
   function getRun(actor, id) {
     const row = runRow(id);
     if (!row) throw new HubError(`找不到运行记录「${id}」。`, 404, 'not_found');
-    return runOut(row);
+    return runOut(row,{logs:true});
   }
 
-  const dispatchTask = transition(dispatchTaskImpl);
-  function dispatchTaskImpl(actor, id, input = {}) {
+  function mergeCandidate(id){
+    const run=runRow(id);
+    const row=run && taskRow(run.task_id);
+    if(!row || row.active_run_id!==id || row.status!=='done')
+      throw new HubError('任务未验收或已重开，请检查当前运行。',409);
+    plans.ready(row);
+    return run;
+  }
+  function previewMerge(actor,id) {
+    requireHuman(actor);
+    return preview(mergeCandidate(id));
+  }
+  const mergeRun=transition((actor,id,input)=>{
+    requireHuman(actor);
+    const run=mergeCandidate(id);
+    const sha=merge(run,input);
+    db.prepare('UPDATE runs SET merged_sha=?,updated_at=? WHERE id=?').run(sha,iso(),id);
+    addActivity('run.merged',{actorId:actor.id,projectId:run.project_id,taskId:run.task_id,runId:id,summary:run.task_id+' 已合并 '+sha.slice(0,10)});
+    emit({type:'run.updated',runId:id,taskId:run.task_id});
+    return {sha};
+  });
+
+  function dispatchTask(actor,id,input={}) {
+    let tree;
+    try {
+      return transition(dispatchTaskImpl)(actor,id,input,t=>{tree=t;});
+    } catch(err) {
+      if(tree && !db.prepare('SELECT 1 FROM runs WHERE worktree_path=?').get(tree.dir)){
+        try {releaseTree(tree);} catch { /* preserve a modified worktree */ }
+      }
+      throw err;
+    }
+  }
+  function dispatchTaskImpl(actor, id, input, created) {
     requireHuman(actor);
     const row = taskRow(id);
     if (!row) throw new HubError(`找不到任务「${id}」。`, 404, 'not_found');
     if (!['backlog', 'ready'].includes(row.status)) throw new HubError('只有「待整理」或「可开工」的任务能派活。', 409, 'invalid_state');
+    const team=input.teamId?teams.snapshot(input.teamId,input.teamRevision):null;
+    if(team)input={...input,assignee:team.assignee,reviewer:team.reviewer,workflowId:team.workflowId};
     const assignee = requireAgentRef(input.assignee ?? row.assignee, 'assignee');
     const wf = getWorkflow(input.workflowId || 'standard');
     const needsReview = wf.steps.some((s) => s.key === 'review');
@@ -709,11 +761,21 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
       if (reviewer === assignee) throw new HubError('评审人不能和执行人是同一个 Agent。', 400, 'validation_error');
     }
     const now = iso();
+    plans.ready(row);
+    const commands=plans.parse(row).checks;
+    if(commands.length && (!needsReview||!projectRow(row.project_id).repo_path))
+      throw new HubError('可执行验收需要 Git 仓库与独立评审人，请使用标准交付流。',409);
+    const note = text(input.note, 'note', {max:8000, fallback:''});
     const runId = 'R-' + crypto.randomBytes(3).toString('hex').toUpperCase();
+    const tree=createTree(dataDir,projectRow(row.project_id).repo_path,id,runId);
+    created(tree);
     db.prepare(`
       INSERT INTO runs (id, task_id, project_id, workflow_id, workflow_name, status, created_by, created_at, started_at, updated_at)
       VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?)
     `).run(runId, id, row.project_id, wf.id, wf.name, actor.id, now, now, now);
+    db.prepare('UPDATE runs SET worktree_path=?,branch=?,isolation=?,checks=? WHERE id=?')
+      .run(tree.dir,tree.branch,JSON.stringify(tree.meta),commands.length?JSON.stringify(commands):null,runId);
+    if(team)db.prepare('UPDATE runs SET team_snapshot=? WHERE id=?').run(JSON.stringify(team),runId);
     let position = 1;
     for (const step of wf.steps) {
       let stepAssignee = null;
@@ -733,7 +795,6 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     const aName = actorRow(assignee).name;
     const rName = reviewer ? actorRow(reviewer).name : null;
     const dispatchMessage = systemMessage(`task:${id}`, `用户派活了 · 运行 ${runId} 开始：${wf.name}。执行 @${aName}${needsReview ? ` → 评审 @${rName}` : ''} → 验收 @用户。`, { taskId: id, mentions: needsReview ? [assignee, reviewer] : [assignee] });
-    const note = text(input.note, 'note', {max:8000, fallback:''});
     const trigger = note ? insertMessage({ channel:dispatchMessage.channel, authorId:actor.id,
       body:note, mentions:[assignee], taskId:id }) : dispatchMessage;
     handoffStep(actor, runId, trigger);
@@ -782,7 +843,11 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     const summary = text(input.summary, 'summary', { max: 8000, required: true });
     const handoff = text(input.handoff, 'handoff', { max: 12000, fallback: '' });
     const now = iso();
-    const delivery={handoff};
+    plans.ready(row);
+    const sha=run.worktree_path?verifyTree(run,true):null;
+    checks.gate(run,step,sha);
+    db.prepare('UPDATE runs SET submitted_sha=? WHERE id=?').run(sha,run.id);
+    const delivery={handoff,sha};
     for(const key of ['changes','verification','openIssues','nextSteps'])
       delivery[key]=text(input[key],key,{max:2000});
     db.prepare('UPDATE run_steps SET delivery=? WHERE id=?').run(JSON.stringify(delivery),step.id);
@@ -790,6 +855,8 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     let reviewer = null;
     if (nextReview) {
       reviewer = requireAgentRef(input.reviewer ?? row.reviewer, 'reviewer');
+      if(run.team_snapshot&&reviewer!==JSON.parse(run.team_snapshot).reviewer)
+        throw new HubError('评审人已由派活模板指定。',409,'team_reviewer');
       if (reviewer === actor.id) throw new HubError('不能自己评审自己，请让另一位 Agent 来评审。', 400, 'validation_error');
       if (reviewer === row.assignee) throw new HubError('评审人不能和负责人是同一个 Agent。', 400, 'validation_error');
     }
@@ -834,6 +901,11 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     return rounds + 1;
   }
 
+  function verifySubmission(run) {
+    if(run.branch && verifyTree(run,true)!==run.submitted_sha)
+      throw new HubError('交付提交已变化，请退回后重新提交。',409);
+  }
+
   const submitReview = transition(submitReviewImpl);
   function submitReviewImpl(actor, id, input = {}) {
     requireAgent(actor);
@@ -852,7 +924,11 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     const now = iso();
     db.prepare(`UPDATE run_steps SET status = 'done', summary = ?, verdict = ?, finished_at = ? WHERE id = ?`).run(summary, verdict, now, step.id);
     insertMessage({ channel: `task:${id}`, authorId: actor.id, body: `${verdict === 'pass' ? '**评审通过**' : '**需要修改**'}\n\n${summary}`, taskId: id });
+    checks.idle(run.id);
     if (verdict === 'pass') {
+      plans.ready(row);
+      verifySubmission(run);
+      checks.gate(run,step,run.submitted_sha);
       activateHumanGate(run.id, now);
       db.prepare(`UPDATE runs SET status = 'awaiting_human', updated_at = ? WHERE id = ?`).run(now, run.id);
       db.prepare('UPDATE tasks SET progress = ?, updated_at = ? WHERE id = ?').run(88, now, id);
@@ -883,6 +959,8 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     if (run.status === 'running') throw new HubError('还在等同行评审，暂时不能验收。', 409, 'invalid_state');
     if (run.status !== 'awaiting_human') throw new HubError('这轮运行不在「待用户验收」状态。', 409, 'invalid_state');
     checkStep(findInProgressStep(run.id),input);
+    plans.ready(row);
+    verifySubmission(run);
     const note = text(input.note, '验收备注', { max: 8000, fallback: '' });
     const now = iso();
     db.prepare(`UPDATE run_steps SET status = 'done', verdict = 'pass', summary = ?, finished_at = ? WHERE run_id = ? AND key = 'human_gate' AND status = 'in_progress'`).run(note || '验收通过', now, run.id);
@@ -929,6 +1007,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     const run = activeRunFor(row);
     if (!['running', 'awaiting_human'].includes(run.status)) throw new HubError('这轮运行已经结束，不用撤回。', 409, 'invalid_state');
     checkStep(findInProgressStep(run.id),input);
+    checks.idle(run.id);
     const note = text(input.note, '撤回原因', { max: 1000, fallback: '' });
     const now = iso();
     db.prepare(`UPDATE run_steps SET status = 'cancelled', finished_at = COALESCE(finished_at, ?) WHERE run_id = ? AND status IN ('pending', 'in_progress')`).run(now, run.id);
@@ -1006,6 +1085,8 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
 
   function compactTask(task) {
     return {
+      scanLimited:task.scanLimited,unmerged:task.unmerged,blockedBy:task.blockedBy,blockers:task.blockers,writePaths:task.writePaths,overlaps:task.overlaps,
+      worktreePath:task.activeRun?.worktreePath,branch:task.activeRun?.branch,checks:task.checks,
       next: task.next, id: task.id, title: task.title, status: task.status, statusLabel: task.statusLabel, priority: task.priority,
       projectId: task.projectId, projectName: task.project?.name, assignee: task.assignee ? task.assignee.id : null,
       reviewer: task.reviewer ? task.reviewer.id : null, progress: task.progress, labels: task.labels,
@@ -1078,6 +1159,14 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
   // ---------- MCP tool layer ----------
 
   const toolHandlers = {
+    run_checks(actor,args){
+      requireAgent(actor);
+      const taskId=text(args.taskId,'taskId',{required:true,max:80});
+      const row=taskRow(taskId);
+      if(!row)throw new HubError('任务不存在',404);
+      plans.ready(row);
+      return checks.start(actor,{taskId,stepId:args.stepId});
+    },
     project_memory(actor,args){requireAgent(actor);return workspace.memory(actor,args);},
     meeting_reply(actor,args){requireAgent(actor);return workspace.speak(actor,args);},
     whoami(actor) {
@@ -1149,6 +1238,7 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
       requireAgent(actor);
       const task = createTask(actor, {
         projectId: args.projectId, title: args.title, description: args.description, acceptance: args.acceptance,
+        blockedBy:args.blockedBy,writePaths:args.writePaths,checks:args.checks,
         priority: args.priority, labels: args.labels, dueDate: args.dueDate, status: 'backlog', assignee: args.assignee, reviewer: args.reviewer,
       });
       return { ok: true, task: compactTask(task), note: '已放进「待整理」。什么时候派活由用户决定。' };
@@ -1236,10 +1326,10 @@ export function createDomain(db, { projectRoot = null, onMention = null } = {}) 
     setOnHumanMention(fn) { mentionHook = typeof fn === 'function' ? fn : null; },
     systemMessageTo, addActivity,
     listProjects, createProject, updateProject,
-    listTasks, getTaskDetail, createTask, updateTask, setTaskStatus,
-    dispatchTask, submitForReview, submitReview, approveTask, requestChangesHuman, cancelRun,
+    listTasks, getTaskDetail, createTask, createTaskImpl, updateTask, setTaskStatus,
+    previewMerge, mergeRun, dispatchTask, submitForReview, submitReview, approveTask, requestChangesHuman, cancelRun,
     listWorkflows, getWorkflow, listRuns, getRun,
     parseChannel, postMessage, listMessages, searchMessages, listChannels, listActivities,
-    claims, attachments, dashboardSummary, getOverview, getInbox, callTool, toolNames,
+    teams, plans, checks, claims, attachments, dashboardSummary, getOverview, getInbox, callTool, toolNames,
   };
 }

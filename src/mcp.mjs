@@ -50,7 +50,7 @@ async function callHub(name, input) {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'x-whale-agent': agent },
       body: JSON.stringify({ name, arguments: input && typeof input === 'object' && !Array.isArray(input) ? input : {} }),
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(name==='run_checks'?180000:20000),
     });
   } catch (err) {
     const reason = err?.cause?.code || err?.name || err?.message || String(err);
@@ -83,7 +83,7 @@ async function handleRequest(msg) {
         ok({
           protocolVersion: requested || '2025-06-18',
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'whalebridge', version: '1.4.0' },
+          serverInfo: { name: 'whalebridge', version: '1.6.0' },
           instructions: SERVER_INSTRUCTIONS,
         });
         return;

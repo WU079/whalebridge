@@ -4,6 +4,9 @@
 //   the coordinator may do the work itself or @ another agent to hand it off.
 // - Agent-authored messages may wake other agents only when "Agent 互 @ 唤醒" is enabled.
 // - System messages never wake anyone. Chains are bounded by depth and every per-agent queue is capped.
+import {cliMeter,saveUsage} from './teams.mjs';
+import {recordDshWake} from './dsh.mjs';
+import {verifyTree} from './worktrees.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -61,7 +64,7 @@ function killTree(child) {
   } catch { /* ignore */ }
 }
 
-function runProcess({ command, args, cwd, env, input = null, timeoutMs = 120000, maxOutput = 512 * 1024, signal }) {
+function runProcess({ command, args, cwd, env, input = null, timeoutMs = 120000, maxOutput = 512 * 1024, signal, meter }) {
   return new Promise((resolve) => {
     let child;
     try {
@@ -90,7 +93,8 @@ function runProcess({ command, args, cwd, env, input = null, timeoutMs = 120000,
       timedOut = true; killTree(child);
       setTimeout(() => finish({ code: null, signal: null, error: 'timed out', timedOut: true, aborted, stdout, stderr }), 1500).unref?.();
     }, timeoutMs);
-    child.stdout?.on('data', (d) => { if (stdout.length < maxOutput) stdout += d.toString(); });
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (d) => { if(meter)meter.push(d);else if (stdout.length < maxOutput) stdout += d; });
     child.stderr?.on('data', (d) => { if (stderr.length < maxOutput) stderr += d.toString(); });
     child.on('error', (err) => finish({ code: null, signal: null, error: err?.message || String(err), timedOut, aborted, stdout, stderr }));
     child.on('close', (code, sig) => finish({ code, signal: sig, timedOut, aborted, stdout, stderr }));
@@ -178,12 +182,26 @@ function existingDir(p) {
   try { return Boolean(p) && fs.statSync(p).isDirectory(); } catch { return false; }
 }
 
+// Explicitly bind every spawned client to the hub that owns this job.
+// An installed client may be configured for a different checkout or port.
+export function wakeBridgeArgs(ctx,agentId){
+  const root=ctx.root||ROOT;
+  const dataDir=ctx.dataDir||path.join(root,'data');
+  const args=[path.join(root,'src','mcp.mjs'),'--agent',agentId,'--data-dir',dataDir];
+  const info=JSON.parse(fs.readFileSync(path.join(dataDir,'server.json'),'utf8'));
+  const url=new URL(info.url);
+  if(url.protocol!=='http:'||!['127.0.0.1','localhost','[::1]'].includes(url.hostname))
+    throw new HubError('无法验证当前工作台的本地服务地址。',409);
+  return [...args,'--url',url.origin];
+}
+
 // DSH headless is launched with this generated patch so the bridge always points at
 // THIS checkout/plugin and its hub data directory. Do not hardcode machine paths in a
 // shared patch file: the repo is also installed as a portable DSH bundle.
-export function buildHeadlessMcpPatch({ root = ROOT, dataDir = path.join(root, 'data'), command = process.execPath } = {}) {
+export function buildHeadlessMcpPatch({ root = ROOT, dataDir = path.join(root, 'data'), command = process.execPath, bridgeArgs, model } = {}) {
   const q = (v) => JSON.stringify(String(v));
   return [
+    ...(model ? ['- id: agent-default-model','  config:','    provider: deepseek-official','    model: '+q(model)] : []),
     '- insert:',
     '    - id: whalebridge-mcp',
     "      name: '@deepseek-ai/dsh-mcp-client'",
@@ -192,39 +210,42 @@ export function buildHeadlessMcpPatch({ root = ROOT, dataDir = path.join(root, '
     '        transport: stdio',
     `        command: ${q(command)}`,
     '        args:',
-    `          - ${q(path.join(root, 'src', 'mcp.mjs'))}`,
-    `          - ${q('--agent')}`,
-    `          - ${q('dsh')}`,
-    `          - ${q('--data-dir')}`,
-    `          - ${q(dataDir)}`,
+    ...(bridgeArgs || [path.join(root,'src','mcp.mjs'),'--agent','dsh','--data-dir',dataDir]).map(arg=>'          - '+q(arg)),
     '        env:',
     '          ELECTRON_RUN_AS_NODE: "1"',
     `          WHALE_HUB_DATA: ${q(dataDir)}`,
     `        cwd: ${q(root)}`,
-    '        toolCallTimeoutMs: 25000',
+    '        toolCallTimeoutMs: 180000',
     '        failOnStartupError: false',
     '',
   ].join('\n');
 }
 
+export function toolMode(ctx,defaultMode){
+  if(ctx.jobs?.[0]?.role==='meeting')return 'read-only';
+  return ctx.policy?.tools && ctx.policy.tools!=='host'?ctx.policy.tools:defaultMode;
+}
+
 async function runDsh(prompt, ctx) {
   const root = ctx.root || ROOT;
-  const workdir = existingDir(ctx.workspace) ? ctx.workspace : root;
+  const workdir = ctx.jobs?.[0]?.runScope ? ctx.workspace : existingDir(ctx.workspace) ? ctx.workspace : root;
   const exe = findDshExe(ctx);
   if (!exe) return { status: 'failed', detail: '找不到 DSH 可执行文件（设置 WHALE_DSH_EXE，或在数据目录的 wake.local.json 里写 dshExe）' };
   const entry = path.join(path.dirname(exe), 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js');
   const auth = findDshAuthPatch(ctx);
   if (!auth) return { status: 'failed', detail: '找不到 DSH 无头凭据补丁（设置 WHALE_DSH_AUTH_PATCH，或在数据目录的 wake.local.json 里写 dshAuthPatch）' };
+  const bridgeArgs=wakeBridgeArgs(ctx,'dsh');
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-dsh-patch-'));
   const wbPatch = path.join(tempDir, 'headless-mcp.patch.yml');
-  fs.writeFileSync(wbPatch, buildHeadlessMcpPatch({ root, dataDir: ctx.dataDir || path.join(root, 'data') }), 'utf8');
-  const permission = ctx.jobs?.[0]?.role==='meeting' ? 'read-only' : process.env.WHALE_WAKE_DSH_PERMISSION || 'workspace-write';
+  fs.writeFileSync(wbPatch, buildHeadlessMcpPatch({ root, bridgeArgs, model:ctx.policy?.model, dataDir: ctx.dataDir || path.join(root, 'data') }), 'utf8');
+  const permission = toolMode(ctx,process.env.WHALE_WAKE_DSH_PERMISSION || 'workspace-write');
   const timeoutMs = resolveWakeTimeoutMs('dsh');
   let res;
   try {
     res = await runProcess({
       command: exe,
-      args: ['--expose-internals', entry, '--profile', 'headless', '--patch', auth, '--patch', wbPatch, '--permission-mode', permission, '--approval-policy', 'never', '-'],
+      args: ['--expose-internals', entry, '--profile', 'headless', '--patch', auth, '--patch', wbPatch, '--permission-mode', permission, '--approval-policy', 'never', ...(ctx.meter?['--json']:[]), '-'],
+      meter:ctx.meter,
       cwd: workdir,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
       input: prompt,
@@ -243,14 +264,19 @@ async function runDsh(prompt, ctx) {
 
 async function runCodex(prompt, ctx) {
   const root = ctx.root || ROOT;
-  const workdir = existingDir(ctx.workspace) ? ctx.workspace : root;
+  const workdir = ctx.jobs?.[0]?.runScope ? ctx.workspace : existingDir(ctx.workspace) ? ctx.workspace : root;
   const exe = findCodexExe();
   if (!exe) return { status: 'failed', detail: '找不到同目录下的 codex.exe 和 codex-code-mode-host.exe，请检查 Codex 安装或 WHALE_CODEX_EXE' };
-  const sandbox = ctx.jobs?.[0]?.role==='meeting' ? 'read-only' : process.env.WHALE_WAKE_CODEX_SANDBOX || 'workspace-write';
+  const sandbox = toolMode(ctx,process.env.WHALE_WAKE_CODEX_SANDBOX || 'workspace-write');
   const timeoutMs = resolveWakeTimeoutMs('codex');
   const res = await runProcess({
     command: exe,
-    args: ['exec', '--skip-git-repo-check', '--sandbox', sandbox, '-c', 'approval_policy="never"', '-C', workdir, '-'],
+    meter:ctx.meter,
+    args: ['exec',...(ctx.meter?['--json']:[]),'--skip-git-repo-check','--sandbox',sandbox,'-c','approval_policy="never"',
+      '-c','mcp_servers.whalebridge.command='+JSON.stringify(process.execPath),
+      '-c','mcp_servers.whalebridge.args='+JSON.stringify(wakeBridgeArgs(ctx,'codex')),
+      '-c','mcp_servers.whalebridge.env.ELECTRON_RUN_AS_NODE="1"',
+      ...(ctx.policy?.model?['--model',ctx.policy.model]:[]),'-C',workdir,'-'],
     cwd: workdir,
     env: { ...process.env },
     input: prompt,
@@ -272,6 +298,7 @@ async function runCodex(prompt, ctx) {
 // anything else uses its channel (lobby / project:<id>). The first wake creates a
 // conversation; later wakes for the same scope reuse it via send-message.
 function jobScope(job) {
+  if(job?.runScope) return 'task:'+job.task_id+':'+job.runScope;
   if (!job) return null;
   if (job.task_id) return `task:${job.task_id}`;
   return job.channel ? String(job.channel) : null;
@@ -291,14 +318,14 @@ function antigravityTitle(agent, scope) {
 
 export async function runAntigravity(prompt, ctx = {}) {
   const root = ctx.root || ROOT;
-  const workdir = existingDir(ctx.workspace) ? ctx.workspace : root;
+  const workdir = ctx.jobs?.[0]?.runScope ? ctx.workspace : existingDir(ctx.workspace) ? ctx.workspace : root;
   const findHub = typeof ctx.findAntigravityHub === 'function' ? ctx.findAntigravityHub : findAntigravityHub;
   const hub = findHub();
   if (!hub) return { status: 'failed', detail: 'Antigravity 桌面端没有运行（找不到存活的 hub）' };
   const exe = ctx.antigravityExe || process.env.WHALE_ANTIGRAVITY_LS_EXE || path.join(process.env.LOCALAPPDATA || '', 'Programs', 'antigravity', 'resources', 'bin', 'language_server.exe');
   const fileExists = typeof ctx.fileExists === 'function' ? ctx.fileExists : (p) => { try { return fs.existsSync(p); } catch { return false; } };
   if (!fileExists(exe)) return { status: 'failed', detail: '找不到 Antigravity language_server.exe' };
-  const model = process.env.WHALE_ANTIGRAVITY_MODEL || 'flash';
+  const model = ctx.policy?.model || process.env.WHALE_ANTIGRAVITY_MODEL || 'flash';
   const agentId = ctx.agent?.id || 'antigravity';
   const scope = antigravityScope(ctx.jobs);
   const title = antigravityTitle(ctx.agent, scope);
@@ -387,11 +414,11 @@ function buildWakePrompt(agent, jobs, { agentWake = true, maxDepth = 3, others =
     : `你是鲸桥 WhaleBridge 的成员「${agent.name}」（agent id: ${agent.id}）。用户或同伴刚刚在鲸桥里 @ 了你，鲸桥把你唤醒。`;
   const workflow = jobs[0]?.step_id;
   const taskSteps = workflow
-    ? `先调用 get_inbox 和 get_task 核对当前任务和步骤，若 task.next.stepId 与本次邀请的 ${workflow} 不一致、已撤回或已交接则停止。` +
+    ? `先调用 get_inbox 和 get_task 核对当前任务和步骤，若 task.next.stepId 与本次邀请的 ${workflow} 不一致、已撤回或已交接则停止。检查 blockers、unmerged、overlaps，前置任务未完成时停止；有未合并依赖或写入重叠时先核实和协调。` +
       (jobs[0].role === 'review'
         ? '你是评审人。独立核实交付与验收标准，用 submit_review 提交 pass 或 changes 和具体证据。'
         : '你是执行人。按任务、备注和验收标准完成并验证工作，使用 report_progress 报进度，完成后调用 submit_for_review。') +
-      '提交时带上本次 get_task 返回的 task.next.stepId。旧工具无 stepId 时在 summary 首行单独写 WB-STEP 加空格和步骤编号。实施交付写明 changes、verification、openIssues、nextSteps。若受阻，用 comment_on_task 说明原因。系统负责交接，不要另外 @ 下一位，不要代替用户验收。'
+      '提交时带上本次 get_task 返回的 task.next.stepId。旧工具无 stepId 时在 summary 首行单独写 WB-STEP 加空格和步骤编号。实施交付写明 changes、verification、openIssues、nextSteps。如 task.checks 非空，提交实施或通过评审前用 run_checks(taskId,stepId) 实跑，失败则修复或退回，禁止自行声称已通过。若受阻，用 comment_on_task 说明原因。系统负责交接，不要另外 @ 下一位，不要代替用户验收。'
     : coordinator
     ? `请你使用鲸桥 MCP（server「whalebridge」）工具和你的原生工具处理：
 1. 先调用 get_inbox 看收件箱；如果消息与任务有关，用 get_task 读对应任务的上下文。
@@ -413,6 +440,7 @@ ${items}
 【工作目录与权限】
 - 编辑文件前必须调用 file_claims，action=claim，paths 为相对路径，任务填 taskId，项目频道填 projectId，大厅省略。冲突则暂停写入并协调，长任务每 25 分钟续期，结束或退出前用 release 释放。
 - 你的工作目录：${workspace}
+${jobs[0].runScope?'本次运行 '+jobs[0].runScope+' 只使用上述独立目录。get_task 查看 activeRun。Git 运行由实施者在运行分支提交改动后交付。如未设置 Git 身份，只对该次提交使用 git -c user.name='+agent.id+' -c user.email='+agent.id+'@localhost commit。禁止切分支、合并或推送，评审人只读。':''}
 - 你可以在这个目录内使用原生工具读写文件、运行命令和测试。不要访问或修改这个目录之外的路径。
 - 绝对不要读取、打印或修改 data/secrets.json、.env 等凭据文件、.git 内部文件或系统配置；不要 git push、强制推送或改远端；不要直接改 data/hub.sqlite 等平台数据（平台数据只通过鲸桥 MCP 工具读写）。
 - 所有回复/安排都用鲸桥 MCP 的 post_message（指定原频道 ${channels}）或 comment_on_task 发出去，让用户和其他 Agent 看得到；普通聊天回复不要只留在终端里。${dshHint}
@@ -505,7 +533,7 @@ export function createWakeManager({ db, domain, projectRoot = ROOT, runner = nul
       WHERE j.status IN ('queued','running') OR (j.status='dispatched' AND j.finished_at>?)
       ORDER BY j.id`).all(new Date(Date.now()-CONTEXT_TTL_MS).toISOString());
     const assignments=db.prepare(`SELECT t.id AS taskId,t.title,t.progress,s.key AS role,s.assignee AS agentId,
-      p.repo_path AS workspace FROM tasks t JOIN run_steps s ON s.run_id=t.active_run_id
+      COALESCE(r.worktree_path,p.repo_path) AS workspace FROM tasks t JOIN runs r ON r.id=t.active_run_id JOIN run_steps s ON s.run_id=t.active_run_id
       JOIN projects p ON t.project_id=p.id WHERE s.kind='agent' AND s.status='in_progress' ORDER BY t.updated_at DESC`).all();
     for(const task of assignments) task.files=domain.claims.alerts(task.taskId,task.agentId);
     return {active,assignments,claims:domain.claims.list(),recent:listJobs(25)};
@@ -578,7 +606,8 @@ export function createWakeManager({ db, domain, projectRoot = ROOT, runner = nul
     try {
       let project = null;
       if (info.taskId) {
-        const t = db.prepare('SELECT project_id FROM tasks WHERE id = ?').get(info.taskId);
+        const t = db.prepare('SELECT t.project_id,r.worktree_path FROM tasks t LEFT JOIN runs r ON t.active_run_id=r.id WHERE t.id = ?').get(info.taskId);
+        if(t?.worktree_path) return t.worktree_path;
         if (t) project = db.prepare('SELECT repo_path FROM projects WHERE id = ?').get(t.project_id);
       } else if (info.projectId) {
         project = db.prepare('SELECT repo_path FROM projects WHERE id = ?').get(info.projectId);
@@ -756,6 +785,20 @@ export function createWakeManager({ db, domain, projectRoot = ROOT, runner = nul
     for (const j of allQueued) {
       const stale = j.step_id && !db.prepare(`SELECT 1 FROM run_steps s JOIN tasks t ON t.active_run_id=s.run_id
         WHERE t.id=? AND s.id=? AND s.assignee=? AND s.status='in_progress'`).get(j.task_id,j.step_id,agentId);
+      const tree=j.task_id && db.prepare('SELECT r.* FROM tasks t JOIN runs r ON t.active_run_id=r.id WHERE t.id=?').get(j.task_id);
+      let invalid=false;
+      if(tree?.worktree_path){
+        try {verifyTree(tree);} catch {invalid=true;}
+        j.runScope=tree.id;
+      }
+      if(!stale && j.task_id && (invalid || (tree?.worktree_path && tree.worktree_path!==j.workspace) ||
+          (!tree?.worktree_path && db.prepare('SELECT 1 FROM runs WHERE worktree_path=?').get(j.workspace)))){
+        db.prepare("UPDATE wake_jobs SET status='failed',detail='运行工作区已变化，未在其他目录执行',finished_at=? WHERE id=?").run(nowIso(),j.id);
+        j.skip=true;
+        domain.emit({type:'wake.updated',agentId,status:'failed'});
+        continue;
+      }
+
       if (stale || (j.depth > 0 && !isAgentWakeEnabled())) {
         db.prepare("UPDATE wake_jobs SET status='skipped', detail=?, finished_at=? WHERE id=?")
           .run(stale ? 'step_changed' : 'agent_wake_disabled', nowIso(), j.id);
@@ -804,8 +847,11 @@ export function createWakeManager({ db, domain, projectRoot = ROOT, runner = nul
       const controller = new AbortController();
       controllers.set(agentId, controller);
       let result;
+      const snapshot=first.step_id&&db.prepare('SELECT team_snapshot FROM runs JOIN run_steps s ON runs.id=s.run_id WHERE s.id=?').get(first.step_id)?.team_snapshot;
+      const policy=snapshot?JSON.parse(snapshot).agents[agentId]:null;
+      const meter=first.step_id&&agentId!=='antigravity'?cliMeter(agentId):null;
       try {
-        result = await run(agentId, prompt, { agent, jobs: jobRows, root: projectRoot, workspace, signal: controller.signal, maxDepth, dataDir: hubDataDir, conversations });
+        result = await run(agentId, prompt, { agent, policy, meter, jobs: jobRows, root: projectRoot, workspace, signal: controller.signal, maxDepth, dataDir: hubDataDir, conversations });
       } catch (err) {
         result = { status: 'failed', detail: cleanLine(err?.message || String(err)) };
       } finally {
@@ -814,6 +860,12 @@ export function createWakeManager({ db, domain, projectRoot = ROOT, runner = nul
       if (closed) {
         db.prepare(`UPDATE wake_jobs SET status = 'interrupted', detail = '鲸桥正在关闭，唤醒被中止', finished_at = ? WHERE id IN (${marks})`).run(nowIso(), ...ids);
         return;
+      }
+      const {usage,sessionId}=meter?.finish()||{};
+      if(agentId==='dsh'&&recordDshWake(db,first.task_id,sessionId))domain.emit({type:'task.updated',taskId:first.task_id});
+      if(result?.usage||usage){
+        const runId=domain.transaction(()=>saveUsage(db,first,agentId,policy?.model,result?.usage||usage))();
+        if(runId)domain.emit({type:'run.updated',runId});
       }
       if (controller.signal.aborted) {
         recentContext.delete(agentId);
