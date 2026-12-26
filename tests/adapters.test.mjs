@@ -8,11 +8,12 @@ import { openDatabase, SCHEMA_VERSION } from '../src/db.mjs';
 import { sha256Hex } from '../src/secrets.mjs';
 import { getAdapter, runtimeCatalog, resolveWakeTimeoutMs, probeRuntime } from '../src/adapters/index.mjs';
 import { buildHeadlessMcpPatch } from '../src/wake.mjs';
+import { opencodeMeter } from '../src/adapters/opencode.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 test('runtime registry: built-ins are metadata-driven and timeout precedence is settings → env → default', () => {
-  assert.deepEqual(runtimeCatalog().map((r) => r.id), ['dsh', 'codex', 'antigravity']);
+  assert.deepEqual(runtimeCatalog().map((r) => r.id), ['dsh', 'codex', 'antigravity', 'opencode']);
   assert.equal(getAdapter('nope'), null);
   assert.equal(getAdapter('dsh').mode, 'sync');
   assert.equal(getAdapter('codex').usage, true);
@@ -20,6 +21,9 @@ test('runtime registry: built-ins are metadata-driven and timeout precedence is 
   assert.equal(getAdapter('antigravity').usage, false);
   assert.deepEqual(getAdapter('antigravity').toolModes, ['host']);
   assert.ok(getAdapter('codex').toolModes.includes('workspace-write'));
+  assert.equal(getAdapter('opencode').mode, 'sync');
+  assert.equal(getAdapter('opencode').usage, true);
+  assert.deepEqual(getAdapter('opencode').toolModes, ['workspace-write', 'read-only']);
   assert.equal(probeRuntime('nope').ready, null);
 
   // Legacy call shapes keep working.
@@ -28,6 +32,9 @@ test('runtime registry: built-ins are metadata-driven and timeout precedence is 
   assert.equal(resolveWakeTimeoutMs('dsh', { WHALE_WAKE_TIMEOUT_MS: '900000' }), 900000);
   assert.equal(resolveWakeTimeoutMs('dsh', { WHALE_WAKE_DSH_TIMEOUT_MS: '300000', WHALE_WAKE_TIMEOUT_MS: '900000' }), 300000);
   assert.equal(resolveWakeTimeoutMs('codex', { WHALE_WAKE_CODEX_TIMEOUT_MS: 'nope', WHALE_WAKE_TIMEOUT_MS: '900000' }), 900000);
+  assert.equal(resolveWakeTimeoutMs('opencode', {}), 600000);
+  assert.equal(resolveWakeTimeoutMs('opencode', { WHALE_WAKE_OPENCODE_TIMEOUT_MS: '120000', WHALE_WAKE_TIMEOUT_MS: '900000' }), 120000);
+  assert.equal(resolveWakeTimeoutMs('opencode', { WHALE_WAKE_TIMEOUT_MS: '900000' }), 900000);
 
   // A member's own settings win over env, and a runtime-agnostic agent id can share an adapter.
   const member = { id: 'dsh2', runtime: 'dsh', settings: JSON.stringify({ timeoutMs: 42000 }) };
@@ -37,6 +44,32 @@ test('runtime registry: built-ins are metadata-driven and timeout precedence is 
   const patch = buildHeadlessMcpPatch({ model: 'm-test', agentId: 'dsh2' });
   assert.match(patch, /model: "m-test"/);
   assert.match(patch, /- "--agent"\n\s+- "dsh2"/);
+});
+
+test('opencode adapter: the ndjson event parser sums token usage and keeps text, session and error messages', () => {
+  const m = opencodeMeter();
+  m.push('{"type":"step_start","sessionID":"ses_a","part":{}}\n');
+  m.push('{"type":"text","sessionID":"ses_a","part":{"text":"第一段"}}\n');
+  m.push('{"type":"step_finish","sessionID":"ses_a","part":{"tokens":{"input":100,"output":5,"reasoning":3,"cache":{"read":7,"write":0}}}}\n');
+  m.push('{"type":"text","sessionID":"ses_a","part":{"text":"第二段"}}\n');
+  m.push('{"type":"step_finish","sessionID":"ses_a","part":{"tokens":{"input":50,"output":8}}}\n');
+  const r = m.finish();
+  assert.equal(r.sessionId, 'ses_a');
+  assert.deepEqual(r.usage, { tokensIn: 150, tokensOut: 13 });
+  assert.match(r.text, /第一段\n第二段/);
+  // A stream can be cut mid-line; malformed fragments are ignored safely.
+  const cut = opencodeMeter();
+  cut.push('{"type":"text","part":{"text":"前半');
+  cut.push('"}}\n');
+  assert.match(cut.finish().text, /前半/);
+  // Negative / missing token counters never become usage.
+  const bad = opencodeMeter();
+  bad.push('{"type":"step_finish","part":{"tokens":{"input":-1,"output":2}}}\n');
+  assert.equal(bad.finish().usage, undefined);
+  // Error events carry a readable message without needing stderr.
+  const e = opencodeMeter();
+  e.push('{"type":"error","error":{"type":"unknown","message":"Agent not found: \\"does-not-exist\\""}}\n');
+  assert.match(e.finish().error, /Agent not found/);
 });
 
 test('schema v11 → v12 is additive and preserves user-edited names, handles and integration notes', () => {
@@ -94,7 +127,7 @@ test('a fourth member is data-driven: own token, dynamic mentions, templates and
   try {
     const boot0 = await call('GET', '/api/bootstrap', human);
     assert.equal(boot0.status, 200);
-    assert.deepEqual(boot0.data.runtimes.map((r) => r.id), ['dsh', 'codex', 'antigravity']);
+    assert.deepEqual(boot0.data.runtimes.map((r) => r.id), ['dsh', 'codex', 'antigravity', 'opencode']);
     assert.match(boot0.data.runtimes.find((r) => r.id === 'antigravity').summary, /Antigravity/i);
 
     // Unknown runtime / duplicate names are rejected; creating a member issues its own MCP token.
@@ -114,6 +147,16 @@ test('a fourth member is data-driven: own token, dynamic mentions, templates and
     assert.equal(row.enabled, 1);
     assert.equal((await call('POST', '/api/agents', human, { runtime: 'codex', id: 'codex2', name: 'Other' })).status, 409);
     assert.equal((await call('POST', '/api/agents', human, { runtime: 'codex', id: 'codex3', name: 'Codex2' })).status, 409);
+
+    // OpenCode is registered as a runtime; for now its global MCP identity allows exactly one member with id "opencode".
+    assert.equal((await call('POST', '/api/agents', human, { runtime: 'opencode', id: 'oc-1', name: 'OC1' })).status, 400);
+    const oc = await call('POST', '/api/agents', human, { runtime: 'opencode', id: 'opencode', name: 'OpenCode' });
+    assert.equal(oc.status, 201, JSON.stringify(oc.data));
+    assert.equal(oc.data.agent.runtime, 'opencode');
+    assert.equal(oc.data.agent.enabled, true);
+    assert.ok(oc.data.token);
+    assert.equal((await call('POST', '/api/agents', human, { runtime: 'opencode', id: 'opencode', name: 'OpenCode Again' })).status, 409);
+    assert.equal((await call('POST', '/api/agents', human, { runtime: 'opencode', id: 'oc-2', name: 'OC2' })).status, 400);
 
     // Its token is a real identity.
     const who = await call('GET', '/api/auth/whoami', made.data.token);

@@ -1094,6 +1094,11 @@ export function createDomain(db, { projectRoot = null, dataDir, onMention = null
     if (!adapter) throw new HubError(`未知运行时「${runtime || '空'}」，可用：${ADAPTER_LIST.map((a) => a.id).join(' / ')}。`, 400, 'validation_error');
     const id = String(input.id || runtime).trim().toLowerCase();
     if (!/^[a-z][a-z0-9_-]{1,23}$/.test(id)) throw new HubError('成员 id 需以小写字母开头、2–24 位，只含小写字母、数字、下划线和短横线。', 400, 'validation_error');
+    // OpenCode V2 reads its whole config (including the whalebridge MCP --agent
+    // identity) from the user's global config; that identity is fixed to "opencode".
+    if (runtime === 'opencode' && id !== 'opencode') throw new HubError('OpenCode 成员的 id 必须是 opencode（全局 OpenCode 配置用这个身份）。', 400, 'validation_error');
+    if (runtime === 'opencode' && db.prepare("SELECT 1 FROM agents WHERE kind = 'agent' AND (runtime = 'opencode' OR id = 'opencode')").get())
+      throw new HubError('OpenCode 运行时目前只支持一个成员（已有 OpenCode 成员）。', 409, 'conflict');
     const existing = db.prepare('SELECT id, name, handle FROM agents').all();
     if (existing.some((a) => a.id.toLowerCase() === id)) throw new HubError(`成员 id「${id}」已被占用。`, 409, 'conflict');
     const name = text(input.name, '显示名', { required: true, max: 20 }).normalize('NFKC');

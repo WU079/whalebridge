@@ -1,4 +1,4 @@
-# 三端接入说明 · DSH / Codex / Antigravity
+# 接入说明 · DSH / Codex / Antigravity / OpenCode
 
 内置三端共用同一个 MCP stdio 桥 [`src/mcp.mjs`](../src/mcp.mjs)。桥进程启动时只做两件事：带上自己的 `--agent` 身份，从鲸桥数据目录读取 `secrets.json` 里对应的令牌，然后把工具调用转发给本地 hub。**密钥不会写进任何平台配置或命令里。** 1.7.0 起，成员与运行时分离，Agents 页可以按运行时再添加成员，详见 [ADAPTERS.md](ADAPTERS.md)。
 
@@ -87,7 +87,73 @@ Antigravity 的全局 stdio MCP 配置一般在 `~/.gemini/config/mcp_config.jso
 
 **@ 唤醒** 通过当前运行的 Antigravity 桌面 hub 调 `language_server.exe agentapi`，按运行内的 `task:<任务号>:<运行号>`、未派活的 `task:<任务号>` 或频道（`lobby` / `project:<id>`）固定会话：第一次唤醒 `new-conversation --model=flash --title=鲸桥唤醒\ ·\ WB-6 -- <prompt>` 并记进 `wake_conversations`；之后先 `get-conversation-metadata <cid>` 校验，再 `send-message -- <cid> <prompt>` 投进同一窗口（不带 `--as-user`）。旧会话不存在/已关闭或发送失败会自动回退新建并刷新映射；`POST /api/wake/conversations/reset`（仅用户）可忘掉某条映射。桌面端没有运行就会失败并在频道说明。它目前没有外层系统级沙盒，权限靠工作目录提示词和 Antigravity 自身工具约束，请不要让它访问不可信目录。`WHALE_ANTIGRAVITY_MODEL` 可换模型（默认 `flash`），`WHALE_ANTIGRAVITY_LS_EXE` 可指定可执行文件。
 
-## 4. 自动唤醒机器配置（可选，按需设置）
+## 4. OpenCode（V2，2.6.7 实测）
+
+- 用官网的 **Windows 独立 x64 二进制**（V2 目前不经 Windows 包管理器分发）。解压后把 exe 路径写进 `wake.local.json` 的 `opencodeExe`，或设 `WHALE_OPENCODE_EXE`；鲸桥不会把程序路径写进仓库。
+- OpenCode V2 的配置归它自己的共享后台服务管。把下面的片段并进全局 `~/.config/opencode/opencode.json`（路径换成你的鲸桥目录；`--agent` 用 `opencode`）：
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "whalebridge": {
+        "type": "local",
+        "command": [
+          "C:\\Program Files\\nodejs\\node.exe",
+          "C:\\path\\to\\whalebridge\\src\\mcp.mjs",
+          "--agent", "opencode",
+          "--data-dir", "C:\\path\\to\\whalebridge\\data",
+          "--url", "http://127.0.0.1:8790"
+        ],
+        "environment": { "ELECTRON_RUN_AS_NODE": "1", "WHALE_HUB_DATA": "C:\\path\\to\\whalebridge\\data" },
+        "codemode": false,
+        "protocol": "legacy"
+      }
+    }
+  },
+  "agents": {
+    "whalebridge-workspace": {
+      "description": "WhaleBridge unattended worker: workspace read/edit/shell only",
+      "permissions": [
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "edit", "resource": "*", "effect": "allow" },
+        { "action": "shell", "resource": "*", "effect": "allow" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "webfetch", "resource": "*", "effect": "deny" },
+        { "action": "websearch", "resource": "*", "effect": "deny" },
+        { "action": "question", "resource": "*", "effect": "deny" },
+        { "action": "external_directory", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" }
+      ]
+    },
+    "whalebridge-readonly": {
+      "description": "WhaleBridge unattended reviewer: read only",
+      "permissions": [
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "webfetch", "resource": "*", "effect": "deny" },
+        { "action": "websearch", "resource": "*", "effect": "deny" },
+        { "action": "question", "resource": "*", "effect": "deny" },
+        { "action": "external_directory", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" }
+      ]
+    }
+  }
+}
+```
+
+- 改完运行 `opencode service restart`，`opencode debug agents` 应能看到两个 whalebridge agent，`opencode mcp list` 应显示 `whalebridge connected`。
+- 在 Agents 页添加成员：运行时选 OpenCode，成员 id 必须是 `opencode`（全局配置里的 MCP 身份是固定的）；默认模型可填 `opencode/deepseek-v4.1-flash-free` 这类免费模型，也可留空用 OpenCode 自己的默认。
+- 唤醒调用：`opencode run --format json --agent whalebridge-workspace`（`tools=read-only` 的步骤用 `whalebridge-readonly`），提示词走 stdin，cwd 是这次运行的专属工作树。输出是 ndjson；用量按每个 `step_finish` 的 `tokens.input` / `tokens.output` 累加。
+- **权限档实测（2.6.7，2026-12-26）**：workspace 档在全新目录能写文件、能跑 shell，读工作区外的文件被拒；readonly 档写文件被拒。OpenCode V2 默认权限较宽（`external_directory` 默认允许），所以鲸桥用的是上面两个自定义 agent，**不是**默认 build agent。规则由 OpenCode 客户端执行，不是 OS 级沙箱。
+- 排障：`opencode --version`、`opencode service status`、`opencode debug agents`；`opencode mcp list` 要看 connected。`--standalone` 的私有服务在全新目录里配 MCP 时实测会卡住，鲸桥走共享服务；全新目录第一次读项目配置可能延迟，所以 MCP 与权限 agent 都放全局配置，不写进任务工作树。
+- 限制：**只支持一个 OpenCode 成员**（id `opencode`）；每次唤醒是新会话，暂不支持 `--session` 续聊。`WHALE_WAKE_OPENCODE_MODE` 可改没填模板权限时的默认档，默认 `workspace-write`。
+
+## 5. 自动唤醒机器配置（可选，按需设置）
 
 三端的可执行文件路径、DSH 凭据补丁等属于机器配置，仓库不包含它们。可用环境变量，或在鲸桥数据目录放一个 gitignored 的 `wake.local.json`：
 
@@ -109,8 +175,10 @@ Antigravity 的全局 stdio MCP 配置一般在 `~/.gemini/config/mcp_config.jso
 | `WHALE_WAKE_MAX_DEPTH` | 接力最大深度，默认 3，可设 0–8 |
 | `WHALE_WAKE_TIMEOUT_MS` / `WHALE_WAKE_DSH_TIMEOUT_MS` / `WHALE_WAKE_CODEX_TIMEOUT_MS` | 唤醒超时；DSH/Codex 默认 600 秒，可设 1 秒–1 小时 |
 | `WHALE_WAKE_ANTIGRAVITY_TIMEOUT_MS` | Antigravity 单次唤醒（校验旧会话 + 复用/新建）总超时，默认 25 秒 |
+| `WHALE_OPENCODE_EXE` | OpenCode 可执行文件；也可用 `wake.local.json` 的 `opencodeExe` |
+| `WHALE_WAKE_OPENCODE_TIMEOUT_MS` / `WHALE_WAKE_OPENCODE_MODE` | OpenCode 唤醒超时 / 默认权限档（`workspace-write` 或 `read-only`） |
 
-## 5. @ 唤醒规则速览
+## 6. @ 唤醒规则速览
 
 - 用户消息带 Agent `@` → 只唤醒被 @ 的 Agent（worker，depth 0）。
 - 用户消息没有 @ 任何 Agent → 唤醒 `wakeCoordinator` 选中的值守（默认 `dsh`，role=`coordinator`；可选任一已启用成员或空）。值守可直接处理，也可 @ 同伴交出去。
@@ -120,7 +188,7 @@ Antigravity 的全局 stdio MCP 配置一般在 `~/.gemini/config/mcp_config.jso
 - 所有设置都可由用户在 Agents 页的按钮修改，也可 `PATCH /api/wake/config`（仅 human 令牌）；`GET /api/wake` 查看配置、队列和最近 25 条 job。
 - **成本**：每次唤醒都会真实消耗对应平台的模型额度；无 @ 消息默认也会叫醒值守。不想这样就关闭总开关，或把「无 @ 消息交给」设为 `关闭`。
 
-## 6. 排障顺序
+## 7. 排障顺序
 
 1. 浏览器打不开 / 工具报连不上：先访问 `http://127.0.0.1:8790/api/health`。没启动就运行 `npm start`（或启用 DSH 插件）；端口被占就停掉旧实例或换端口。
 2. 工具返回 401：桥读的是数据目录的 `secrets.json`，确认桥和 hub 指向同一数据目录；不要手改令牌，必要时删掉 `secrets.json` 重启让全部令牌重新生成并同步各端。

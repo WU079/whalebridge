@@ -3,9 +3,10 @@
 import dsh from './dsh.mjs';
 import codex from './codex.mjs';
 import antigravity from './antigravity.mjs';
+import opencode from './opencode.mjs';
 import { parseAgentSettings, resolveTimeoutFor, DEFAULT_WAKE_TIMEOUT_MS } from './common.mjs';
 
-export const ADAPTER_LIST = [dsh, codex, antigravity];
+export const ADAPTER_LIST = [dsh, codex, antigravity, opencode];
 const BY_ID = new Map(ADAPTER_LIST.map((a) => [a.id, a]));
 
 export function getAdapter(id) { return BY_ID.get(String(id ?? '')) || null; }

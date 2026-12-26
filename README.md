@@ -4,12 +4,18 @@
 
 [三分钟中文演示 · 1080p](https://github.com/WU079/whalebridge/raw/main/demo/WhaleBridge-3min.mp4) · [自己跑一遍](https://github.com/WU079/whalebridge/tree/main/demo) · [参加首批 10 位用户试用](https://github.com/WU079/whalebridge/issues/new?template=trial.yml)
 
+### 1.8.0 · OpenCode 第 4 端
+
+- 新增 `opencode` 运行时（按 OpenCode **2.6.7** 实测）：接入鲸桥的 MCP 与工作树交付流程。一次唤醒跑一个无头回合，提示词走 stdin，`--format json` 事件流里取最终输出与 token 用量。
+- 权限两档由用户全局 `~/.config/opencode/opencode.json` 里的 `whalebridge-workspace` / `whalebridge-readonly` 两个自定义 agent 定义：工作区外目录读取、外部 `.env`、联网与子 agent 被拒；只读档再拒绝 edit 与 shell。写全局配置后要 `opencode service restart`。
+- 目前只支持一个 OpenCode 成员（id `opencode`，共享服务的全局 MCP 身份固定），每次唤醒是新会话。安装、配置片段、实测与限制见 [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) 和 [`docs/ADAPTERS.md`](docs/ADAPTERS.md)。
+
 ### 1.7.0 · Agent 注册表与运行时适配器
 
 - **添加成员**　在 Agents 页添加一个新 Agent：选运行时（内置 DSH / Codex / Antigravity，后续可扩展）、成员 id、显示名、默认模型和超时。每位成员有自己的 MCP 令牌（只在创建时显示一次，写入本机 `secrets.json`，数据库只留哈希）；`@` 补全、mentions、评审人、团队模板和记分卡都会实时包含它。也可以停用成员，历史任务、用量和记录保留。
 - **运行时适配器**　内置三端的唤醒、超时、用量解析、会话登记与取消搬进 [`src/adapters/`](src/adapters/)，`wake.mjs` 不再按 agent id 写分支。适配器契约、权限边界与新增运行时清单见 [`docs/ADAPTERS.md`](docs/ADAPTERS.md)。
 - **数据迁移**　schema v11 → v12 只给 `agents` 表加 `runtime` / `enabled` / `settings` 三列，不改用户改过的显示名、handle、角色简介或接入备注；旧模板与旧运行照常可读。
-- **还在路上**　OpenCode 作为第 4 端、WorkBuddy 排后面。本版不假装已经支持它们。
+- **还在路上**　WorkBuddy 排后面。
 
 ### 1.6.0 · 团队模板、记分卡与 DSH 侧栏
 
@@ -140,6 +146,7 @@ npm start
 | **DeepSeek Harness（DSH）** | 根目录 DSH bundle（`dsh plugin add github:WU079/whalebridge`） | 经同一个 stdio 桥调用 `whoami`、`get_inbox`、`post_message`；Agents 页显示 `lastSeenVia=mcp` |
 | **Codex** | `codex mcp add whalebridge -- node <bridge> --agent codex`，写入 `~/.codex/config.toml` | 真实 `codex exec` 调用了 `whalebridge/whoami`、`post_message` |
 | **Antigravity** | 全局 `~/.gemini/config/mcp_config.json` 的 `mcpServers.whalebridge` | 桌面版新对话经 MCP 调用了 `whoami`、`post_message` |
+| **OpenCode** | 全局 `~/.config/opencode/opencode.json` 的 `mcp.servers.whalebridge` + 两个权限 agent | 2.6.7：`whalebridge_whoami` 返回 opencode 身份；workspace 档工作区写文件、外目录读取被拒；readonly 档写入被拒 |
 
 Agents 页上三端均显示 **MCP 已配置**，`lastSeenVia=mcp`。更细的接入步骤和排障见 [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md)。
 
@@ -190,9 +197,10 @@ Agents 页上三端均显示 **MCP 已配置**，`lastSeenVia=mcp`。更细的�
 - **DSH** → headless profile，`--permission-mode workspace-write --approval-policy never` + 凭据补丁 + 动态生成的无头 MCP 补丁（指向当前安装的 `src/mcp.mjs` 与数据目录，不写死机器路径）；可以原生 write/read。
 - **Codex** → `codex.exe exec --sandbox workspace-write -c approval_policy="never"`，`[mcp_servers.whalebridge] default_tools_approval_mode = 'approve'`；MCP 自动放行、不改审批策略。
 - **Antigravity** → 运行中的桌面 hub `language_server.exe agentapi`：第一次为某个运行（`task:WB-6:R-ABCDEF`）、未派活任务或频道（`lobby` / `project:…`）唤醒时调用 `new-conversation --model=flash` 建一条「鲸桥唤醒 · WB-6」对话，并把 `conversationId` 记进 `wake_conversations`；同一任务之后的唤醒先调 `get-conversation-metadata` 校验旧会话，再用 `send-message`（不带 `--as-user`，多行提示词原样保留）投进同一窗口。旧会话不存在/已关闭（或 `send-message` 失败）会自动回退新建并刷新映射；Agents 页的「固定会话窗口」里可以点「重新开窗口」。**桌面端没运行就唤不醒**，频道会说原因。
+- **OpenCode** → `opencode run --format json --agent whalebridge-workspace`（只读评审用 `whalebridge-readonly`），提示词从 stdin 传入，cwd 是这次运行的专属工作树；用量按每个 `step_finish` 的 `tokens.input` / `tokens.output` 累加。权限规则来自全局配置里的两个自定义 agent（外目录 / `.env` / 联网 / 子 agent / question 被拒）。配置、实测与限制见 [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md)。
 - **安全边界**：三端被明确要求不要访问或修改工作目录之外的路径、不读写 `secrets.json` / `.env` 等凭据、不碰 `.git` 内部与系统配置、不 `git push` / 强推 / 改远端、不直接改 `hub.sqlite` / 不调用派活验收撤回。DSH/Codex 由可写沙盒 + 审批策略兜底；Antigravity 目前靠提示词与它自身的工具权限约束（没有外层系统级沙盒），别让它去碰不可信目录。
-- **无头超时**：DSH / Codex 各 600 秒（10 分钟，可用 `WHALE_WAKE_TIMEOUT_MS` 全局覆盖，或 `WHALE_WAKE_DSH_TIMEOUT_MS` / `WHALE_WAKE_CODEX_TIMEOUT_MS` 单独覆盖，单位毫秒，1 秒–1 小时）；Antigravity 一次唤醒里「校验旧会话 + 复用/新建」共享 25 秒预算（`WHALE_WAKE_ANTIGRAVITY_TIMEOUT_MS` 可覆盖）。超时会杀进程树，并把时限和已捕获的输出字符数写进失败原因（不转发进程原文）。失败/运行完却没在频道回话，都会在频道里出系统提示，原消息与提及仍在收件箱。
-- **自动唤醒的机器配置**：三端可执行文件和 DSH 凭据补丁属于本机环境，不进仓库。可用环境变量 `WHALE_DSH_EXE`、`WHALE_DSH_AUTH_PATCH`、`WHALE_CODEX_EXE`、`WHALE_ANTIGRAVITY_LS_EXE` 等覆盖；也可以在数据目录放一个 gitignored 的 `wake.local.json`：`{"dshExe": "...", "dshAuthPatch": "..."}`。不配置时，DSH/Codex/Antigravity 自动唤醒会失败并在频道说明缺哪一项，但收件箱、看板、消息和 MCP 工具不受影响。
+- **无头超时**：DSH / Codex / OpenCode 各 600 秒（10 分钟，可用 `WHALE_WAKE_TIMEOUT_MS` 全局覆盖，或 `WHALE_WAKE_DSH_TIMEOUT_MS` / `WHALE_WAKE_CODEX_TIMEOUT_MS` / `WHALE_WAKE_OPENCODE_TIMEOUT_MS` 单独覆盖，单位毫秒，1 秒–1 小时）；Antigravity 一次唤醒里「校验旧会话 + 复用/新建」共享 25 秒预算（`WHALE_WAKE_ANTIGRAVITY_TIMEOUT_MS` 可覆盖）。超时会杀进程树，并把时限和已捕获的输出字符数写进失败原因（不转发进程原文）。失败/运行完却没在频道回话，都会在频道里出系统提示，原消息与提及仍在收件箱。
+- **自动唤醒的机器配置**：三端可执行文件和 DSH 凭据补丁属于本机环境，不进仓库。可用环境变量 `WHALE_DSH_EXE`、`WHALE_DSH_AUTH_PATCH`、`WHALE_CODEX_EXE`、`WHALE_ANTIGRAVITY_LS_EXE`、`WHALE_OPENCODE_EXE` 等覆盖；也可以在数据目录放一个 gitignored 的 `wake.local.json`：`{"dshExe": "...", "dshAuthPatch": "...", "opencodeExe": "..."}`。不配置时，对应运行时的自动唤醒会失败并在频道说明缺哪一项，但收件箱、看板、消息和 MCP 工具不受影响。
 
 **验证过的唤醒场景**：显式 @ 三个 Agent 均真实回帖；一条没有 @ 任何人的消息由默认值守 DSH 接管，并在回复里 @Codex 形成 `depth 1` 接力；DSH、Codex、Antigravity 均能用原生工具在工作目录写入并读回验证文件（测试产物已清理）。队列合并、重复 @ 去重、Agent 互 @ 开关、最多 3 层接力、超时摘要等由 `tests/wake.test.mjs` 覆盖。更多细节见 [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md)。
 
@@ -239,6 +247,7 @@ npm run test:agents-ui  # Agents 页添加/编辑/停用成员与一次性令牌
 - `tests/adapters.test.mjs`：运行时注册表与超时优先级（成员设置 → 专属 env → 全局 env → 默认）；v11 → v12 迁移只加列且保留自定义显示名 / handle / 备注；新增成员拿到自己的令牌与身份、mentions 能唤醒、模板与记分卡包含它、停用后不可派活 / 被 @，启用后恢复。
 - `tests/agents.ui.e2e.mjs`：真实无头 Edge 点过 Agents 页「添加 Agent → 一次性令牌 → 设置 → 停用 / 启用 → 接入说明」，并验证重复 id 会在表单里报错。
 - 前端稳定性：任务抽屉与视图都按内容比对后再替换 DOM，`.enter` 入场动画只在首次打开时出现；任务抽屉首次打开、以及进入/切换频道聊天的项目频道时都默认滚到底部（直接看到最新讨论，首帧布局完成后再校准一次），之后的后台刷新保留用户当前滚动位置；SSE 断线重连后会补一次同步，后台静默刷新遇到瞬时错误不会把当前正常视图清空。
+- **OpenCode 2.6.7 真机端到端**：在隔离的临时 hub + 临时 Git 仓库里，给 `opencode` 成员派标准流任务：真实唤醒后在运行工作树里创建 `answer.txt`，调 `run_checks`（actor=opencode，passed）并 `submit_for_review`；以 dsh 身份复跑 checks 通过 → 同行评审通过 → 用户验收 → 预览合并，main 上文件内容正确。该次运行入账 token 15850 / 2027。需要本机已装 OpenCode 并在全局配置登记 MCP 与两个权限 agent，因此不在默认 `npm test` 里。
 - **DSH 插件实测**：用真实 DSH headless 进程加载本仓库的 `cordis.patch.yml` + `index.js`，在独立端口/数据目录启动内嵌鲸桥，`mcp__whalebridge__whoami` 成功返回 `DSH`，`last_seen_via=mcp` 落库；退出后内嵌鲸桥随插件释放、端口关闭。
 - 三端接入：见上表，三条真实消息来自三个平台经同一个 MCP 桥发出。
 
@@ -302,7 +311,7 @@ SQLite 表：`agents`、`avatars`、`projects`、`tasks`、`messages`（含 `rep
 
 ## 接下来可以往哪长
 
-1. 接入 **OpenCode** 作为第 4 端，再接 **WorkBuddy / CodeBuddy**；每端按 [`docs/ADAPTERS.md`](docs/ADAPTERS.md) 的清单实测后加一个 adapter。
+1. 接入 **WorkBuddy / CodeBuddy** 作为第 5 端（OpenCode 已在 1.8.0 接入）；每端按 [`docs/ADAPTERS.md`](docs/ADAPTERS.md) 的清单实测后加一个 adapter。
 2. 合并前在临时副本中复验目标分支与交付提交的组合。
 3. 增加定时唤醒与安静时段。
 4. **token 与产物账本**：采集每次运行的 input/output tokens、成本、改动文件列表、链接产物和测试报告。

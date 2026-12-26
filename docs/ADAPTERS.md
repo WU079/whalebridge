@@ -84,15 +84,26 @@
 - 提示词里的「其他成员」、@ 补全、评审人、模板、记分卡都从 `agents` 表实时读取。
 - 测试可给 `createWakeManager` 注入 `runner`，完全不经过内置适配器（现有测试都这么做）。没注入时 `defaultRun` 按 `adapterForAgent` 找适配器。
 
-## 5. 内置运行时（1.7.0）
+## 5. 内置运行时（1.8.0）
 
 | runtime | mode | usage | session | 工具权限档 | 默认超时 | 环境变量 |
 |---|---|---|---|---|---|---|
 | `dsh` | sync | 有（`--json` 的 `step_end` 事件） | 有（`session` 事件 → `dsh_links`） | host / read-only / workspace-write | 600000 ms | `WHALE_WAKE_DSH_TIMEOUT_MS` |
 | `codex` | sync | 有（`turn.completed` 事件） | 无 | host / read-only / workspace-write | 600000 ms | `WHALE_WAKE_CODEX_TIMEOUT_MS` |
 | `antigravity` | dispatch | 无（显示「—」） | 有（每个 task / 频道复用对话） | 仅 host（桌面端说了算） | 25000 ms | `WHALE_WAKE_ANTIGRAVITY_TIMEOUT_MS`，不吃全局 |
+| `opencode` | sync | 有（`step_finish` 的 `tokens.input` / `tokens.output` 累加） | 解析 `sessionID`，暂不复用 | workspace-write / read-only（不提供 host） | 600000 ms | `WHALE_WAKE_OPENCODE_TIMEOUT_MS` |
 
 超时优先级：成员 `settings.timeoutMs` → 运行时专属环境变量 → `WHALE_WAKE_TIMEOUT_MS`（仅 `globalTimeout` 的运行时）→ 适配器默认值。非法值直接忽略，落到下一层。
+
+### OpenCode（2.6.7 实测）的接入方式
+
+- **程序**：用官网的 Windows 独立 x64 二进制（V2 不通过 Windows 包管理器分发）。路径放环境变量 `WHALE_OPENCODE_EXE`，或本机 `wake.local.json` 的 `opencodeExe`。
+- **配置归 OpenCode 自己的共享后台服务管**：鲸桥的 MCP server 与两套权限 agent 写在用户全局配置 `~/.config/opencode/opencode.json`，**不写进任务工作树**，也不靠单次进程 env（实测共享服务不读客户端的环境变量）。改完要 `opencode service restart`。完整片段见 `docs/INTEGRATIONS.md`。
+- **调用**：`opencode run --format json --agent whalebridge-workspace [--model ...]`，提示词 **从 stdin 传入**（避免 Windows 命令行长度上限）。工作目录就是这次运行的专属工作树。
+- **权限档**：`workspace-write` → 全局配置里的自定义 agent `whalebridge-workspace`：允许工作区内 `read` / `edit` / `shell`，拒绝 `external_directory`、外部 `.env` 读取、`webfetch` / `websearch` / `subagent` / `question`。`read-only` → agent `whalebridge-readonly`：再把 `edit` 与 `shell` 拒绝。
+- **为什么不用它默认的 build agent**：OpenCode V2 的默认权限很宽（`external_directory` 默认允许）。这两个自定义 agent 通过 `--agent` 选择，权限规则由 OpenCode 客户端执行；它们仍然不是 OS 级沙箱。2026-12-26 实测：全新目录里 workspace 档能写文件、读工作区外文件被拒；readonly 档写文件被拒。
+- **用量**：把每个 `step_finish` 事件的 `part.tokens.input` 与 `part.tokens.output` 累加；`reasoning` 与 `cache` 不另加。错误走 `type: "error"` 事件的 message。
+- **边界**：OpenCode 全局配置里的 MCP 身份固定 `--agent opencode`，所以目前**只能有一个 OpenCode 成员**（id 必须 `opencode`）；成员动态接口会拒绝第二个。每次唤醒是新的 OpenCode 会话，暂不支持 `--session` 续聊。`WHALE_WAKE_OPENCODE_MODE` 可改没填模板权限时的默认档（默认 `workspace-write`）。
 
 ## 6. 权限边界（照实说）
 
@@ -101,6 +112,7 @@
 | DSH | DSH 无头会话的 `--permission-mode` + `--approval-policy never` | 只能选该档位；不能把它说成系统级沙箱 |
 | Codex | Codex 自己的 `--sandbox` + `approval_policy = "never"` | 同上 |
 | Antigravity | Antigravity 桌面端 / 自身的对话权限 | 鲸桥只能沿用 host，不能替它改权限 |
+| OpenCode | OpenCode 自己的 `permissions` 规则；鲸桥全局配置里的 `whalebridge-workspace` / `whalebridge-readonly` 两个 agent | 两档见上面；外目录、.env、联网、子 agent 都被规则拒绝；仍不是 OS 沙箱 |
 
 - `workspace-write` 等档位是**客户端自己执行的权限策略**；鲸桥的运行工作树（`git worktree`）与 `file_claims` 是**文件状态隔离与协作提示**，不是操作系统沙箱。
 - 模板里某个成员的 `tools` 只能在适配器 `toolModes` 列出的档位里选；给 Antigravity 选 `read-only` 会被拒绝。
@@ -134,3 +146,4 @@
 - 在 UI 里改可执行文件路径（仍走环境变量与 `wake.local.json`）。
 - 为没有用量能力的运行时估算 token。
 - 自动安装 / 登录任何 CLI。
+- OpenCode 同 runtime 多成员（受全局 MCP 身份限制）、会话续聊（`--session`）与流式 UI。
