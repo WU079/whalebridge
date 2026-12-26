@@ -9,11 +9,12 @@ import { sha256Hex } from '../src/secrets.mjs';
 import { getAdapter, runtimeCatalog, resolveWakeTimeoutMs, probeRuntime } from '../src/adapters/index.mjs';
 import { buildHeadlessMcpPatch } from '../src/wake.mjs';
 import { opencodeMeter } from '../src/adapters/opencode.mjs';
+import { workbuddyMeter } from '../src/adapters/workbuddy.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 test('runtime registry: built-ins are metadata-driven and timeout precedence is settings → env → default', () => {
-  assert.deepEqual(runtimeCatalog().map((r) => r.id), ['dsh', 'codex', 'antigravity', 'opencode']);
+  assert.deepEqual(runtimeCatalog().map((r) => r.id), ['dsh', 'codex', 'antigravity', 'opencode', 'workbuddy']);
   assert.equal(getAdapter('nope'), null);
   assert.equal(getAdapter('dsh').mode, 'sync');
   assert.equal(getAdapter('codex').usage, true);
@@ -24,6 +25,9 @@ test('runtime registry: built-ins are metadata-driven and timeout precedence is 
   assert.equal(getAdapter('opencode').mode, 'sync');
   assert.equal(getAdapter('opencode').usage, true);
   assert.deepEqual(getAdapter('opencode').toolModes, ['workspace-write', 'read-only']);
+  assert.equal(getAdapter('workbuddy').mode, 'sync');
+  assert.equal(getAdapter('workbuddy').usage, true);
+  assert.deepEqual(getAdapter('workbuddy').toolModes, ['workspace-write', 'read-only']);
   assert.equal(probeRuntime('nope').ready, null);
 
   // Legacy call shapes keep working.
@@ -35,6 +39,8 @@ test('runtime registry: built-ins are metadata-driven and timeout precedence is 
   assert.equal(resolveWakeTimeoutMs('opencode', {}), 600000);
   assert.equal(resolveWakeTimeoutMs('opencode', { WHALE_WAKE_OPENCODE_TIMEOUT_MS: '120000', WHALE_WAKE_TIMEOUT_MS: '900000' }), 120000);
   assert.equal(resolveWakeTimeoutMs('opencode', { WHALE_WAKE_TIMEOUT_MS: '900000' }), 900000);
+  assert.equal(resolveWakeTimeoutMs('workbuddy', {}), 600000);
+  assert.equal(resolveWakeTimeoutMs('workbuddy', { WHALE_WAKE_WORKBUDDY_TIMEOUT_MS: '150000', WHALE_WAKE_TIMEOUT_MS: '900000' }), 150000);
 
   // A member's own settings win over env, and a runtime-agnostic agent id can share an adapter.
   const member = { id: 'dsh2', runtime: 'dsh', settings: JSON.stringify({ timeoutMs: 42000 }) };
@@ -70,6 +76,35 @@ test('opencode adapter: the ndjson event parser sums token usage and keeps text,
   const e = opencodeMeter();
   e.push('{"type":"error","error":{"type":"unknown","message":"Agent not found: \\"does-not-exist\\""}}\n');
   assert.match(e.finish().error, /Agent not found/);
+});
+
+test('workbuddy adapter: stream-json parser trusts only the final result (no double counting of usage stages)', () => {
+  const m = workbuddyMeter();
+  m.push('{"type":"system","subtype":"init","session_id":"s-1"}\n');
+  m.push('{"type":"assistant","message":{"content":[{"type":"text","text":"partial"}]}}\n');
+  m.push('{"type":"system","subtype":"usage_update","session_id":"s-1","_meta":{"codebuddy.ai/turnUsage":{"kind":"stage","total":{"usage":{"input_tokens":999,"output_tokens":999}}}}}\n');
+  m.push('{"type":"result","subtype":"success","is_error":false,"result":"最终回答","session_id":"s-1","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":20}}\n');
+  const r = m.finish();
+  assert.equal(r.sessionId, 's-1');
+  assert.equal(r.text, '最终回答');
+  assert.equal(r.error, undefined);
+  assert.deepEqual(r.usage, { tokensIn: 100, tokensOut: 10 });
+  // is_error results become a readable failure.
+  const e = workbuddyMeter();
+  e.push('{"type":"result","subtype":"error_during_execution","is_error":true,"result":"额度不足","session_id":"s-2","usage":{"input_tokens":3,"output_tokens":0}}\n');
+  const er = e.finish();
+  assert.equal(er.error, '额度不足');
+  assert.deepEqual(er.usage, { tokensIn: 3, tokensOut: 0 });
+  // Real error results put the reason in errors[] and report a zero usage that is not recorded.
+  const auth = workbuddyMeter();
+  auth.push('{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Authentication required. Please use /login command to sign in to your account"],"usage":{"input_tokens":0,"output_tokens":0}}\n');
+  const ar = auth.finish();
+  assert.match(ar.error, /Authentication required/);
+  assert.equal(ar.usage, undefined);
+  // No usage in the result means no fabricated number.
+  const n = workbuddyMeter();
+  n.push('{"type":"result","result":"ok","is_error":false}\n');
+  assert.equal(n.finish().usage, undefined);
 });
 
 test('schema v11 → v12 is additive and preserves user-edited names, handles and integration notes', () => {
@@ -127,7 +162,7 @@ test('a fourth member is data-driven: own token, dynamic mentions, templates and
   try {
     const boot0 = await call('GET', '/api/bootstrap', human);
     assert.equal(boot0.status, 200);
-    assert.deepEqual(boot0.data.runtimes.map((r) => r.id), ['dsh', 'codex', 'antigravity', 'opencode']);
+    assert.deepEqual(boot0.data.runtimes.map((r) => r.id), ['dsh', 'codex', 'antigravity', 'opencode', 'workbuddy']);
     assert.match(boot0.data.runtimes.find((r) => r.id === 'antigravity').summary, /Antigravity/i);
 
     // Unknown runtime / duplicate names are rejected; creating a member issues its own MCP token.
@@ -198,6 +233,10 @@ test('a fourth member is data-driven: own token, dynamic mentions, templates and
     assert.equal(on.data.agent.enabled, true);
     assert.equal((await call('PATCH', '/api/agents/codex2', human, { model: '--bad' })).status, 400);
     assert.equal((await call('PATCH', '/api/agents/codex2', human, { timeoutMs: 10 })).status, 400);
+    // Member-level env is restricted to the non-secret WorkBuddy routing keys.
+    const envSet = await call('PATCH', '/api/agents/codex2', human, { env: { CODEBUDDY_CONFIG_DIR: 'C:/tmp/wb-cn', CODEBUDDY_INTERNET_ENVIRONMENT: 'internal', CODEBUDDY_API_KEY: 'must-not-be-stored' } });
+    assert.equal(envSet.status, 200);
+    assert.deepEqual(envSet.data.agent.settings.env, { CODEBUDDY_CONFIG_DIR: 'C:/tmp/wb-cn', CODEBUDDY_INTERNET_ENVIRONMENT: 'internal' });
   } finally {
     await hub.close();
     fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 3 });

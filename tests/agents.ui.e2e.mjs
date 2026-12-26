@@ -23,7 +23,7 @@ try{
   // Add a fourth member: the runtime list, probe text and id/name defaults come from the hub.
   await page.click('[data-action=agent-new]');
   await page.waitForSelector('#modal-form');
-  assert.deepEqual(await page.locator('#agent-runtime option').evaluateAll(o=>o.map(x=>x.value)),['dsh','codex','antigravity','opencode']);
+  assert.deepEqual(await page.locator('#agent-runtime option').evaluateAll(o=>o.map(x=>x.value)),['dsh','codex','antigravity','opencode','workbuddy']);
   assert.equal(await page.inputValue('#agent-id'),'dsh-2');
   assert.match(await page.textContent('#agent-runtime-detail'),/探测/);
   await page.selectOption('#agent-runtime','codex');

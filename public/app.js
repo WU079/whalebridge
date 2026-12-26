@@ -1640,6 +1640,8 @@ async function openSetupModal(agentId) {
     content = block('setup.antigravity.heading', [`<p>${escapeHtml(t('setup.antigravity.p1'))}</p><pre class="setup-pre">${escapeHtml(agJson)}</pre><p style="margin-top:9px">${escapeHtml(t('setup.antigravity.p2'))}</p><p>${escapeHtml(t('setup.antigravity.p3'))}</p>`]);
   } else if (runtimeId === 'opencode') {
     content = block('setup.opencode.heading', [`<p>${escapeHtml(t('setup.opencode.p1'))}</p><pre class="setup-pre">${escapeHtml(`node "${mcpScript}" --agent ${agent.id}`)}</pre><p style="margin-top:9px">${escapeHtml(t('setup.opencode.p2'))}</p><pre class="setup-pre">${escapeHtml('opencode service restart\nopencode run --format json --agent whalebridge-workspace')}</pre>`]);
+  } else if (runtimeId === 'workbuddy') {
+    content = block('setup.workbuddy.heading', [`<p>${escapeHtml(t('setup.workbuddy.p1'))}</p><pre class="setup-pre">${escapeHtml('codebuddy --version\ncodebuddy')}</pre><p style="margin-top:9px">${escapeHtml(t('setup.workbuddy.p2'))}</p>`]);
   } else {
     content = block('setup.stdio.heading', [`<p>${escapeHtml(t('setup.stdio.p1', { name: agent.name }))}</p><pre class="setup-pre">${escapeHtml(`node "${mcpScript}" --agent ${agent.id}`)}</pre><p style="margin-top:9px">${escapeHtml(t('setup.stdio.p2', { name: agent.name }))}</p>`]);
   }

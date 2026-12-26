@@ -4,6 +4,12 @@
 
 [三分钟中文演示 · 1080p](https://github.com/WU079/whalebridge/raw/main/demo/WhaleBridge-3min.mp4) · [自己跑一遍](https://github.com/WU079/whalebridge/tree/main/demo) · [参加首批 10 位用户试用](https://github.com/WU079/whalebridge/issues/new?template=trial.yml)
 
+### 1.9.0 · WorkBuddy 第 5 端
+
+- 新增 `workbuddy` 运行时（**WorkBuddy Code = CodeBuddy CLI**，按 **2.192.0** 实测）：`codebuddy -p --output-format stream-json`，提示词走 stdin；终态 `result` 的 `result` 文本、`session_id` 和 `usage.input_tokens/output_tokens` 入账（不重复累加 `usage_update` 阶段事件）。
+- 每次唤醒用内联 `--mcp-config` + `--strict-mcp-config` 注入带该成员 `--agent` 身份的鲸桥 MCP，因此**可以有多个 WorkBuddy 成员**；工具权限用 `--permission-mode dontAsk` + 逐项 `--allowedTools` 白名单（文档写的逗号串实测不生效，必须每项一个参数）。只读档去掉 Edit / Write / Bash / PowerShell。
+- **如实说的边界**：WorkBuddy 自带的 Bash 沙箱设置读到了 `enabled=true`，但本机 2.192.0 的 sandbox-center 启动失败（管道 ENOENT）后自动回退直跑——`workspace-write` 档目前只是白名单约束，**没有 OS 级文件系统兜底**。只在信任仓库用。双站点（国际 + 国内）可给成员 `settings.env` 配 `CODEBUDDY_CONFIG_DIR` 与 `CODEBUDDY_INTERNET_ENVIRONMENT`，见 [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md)。
+
 ### 1.8.0 · OpenCode 第 4 端
 
 - 新增 `opencode` 运行时（按 OpenCode **2.6.7** 实测）：接入鲸桥的 MCP 与工作树交付流程。一次唤醒跑一个无头回合，提示词走 stdin，`--format json` 事件流里取最终输出与 token 用量。
@@ -147,6 +153,7 @@ npm start
 | **Codex** | `codex mcp add whalebridge -- node <bridge> --agent codex`，写入 `~/.codex/config.toml` | 真实 `codex exec` 调用了 `whalebridge/whoami`、`post_message` |
 | **Antigravity** | 全局 `~/.gemini/config/mcp_config.json` 的 `mcpServers.whalebridge` | 桌面版新对话经 MCP 调用了 `whoami`、`post_message` |
 | **OpenCode** | 全局 `~/.config/opencode/opencode.json` 的 `mcp.servers.whalebridge` + 两个权限 agent | 2.6.7：`whalebridge_whoami` 返回 opencode 身份；workspace 档工作区写文件、外目录读取被拒；readonly 档写入被拒 |
+| **WorkBuddy** | 包内 `bin/codebuddy`（npm `@tencent-ai/codebuddy-code`），每次唤醒内联 `--mcp-config` 注入 | 2.192.0：真实 wake 在工作树写 `answer.txt`、调 `run_checks`（actor=workbuddy，passed）→ 评审 → 验收 → 合并；白名单写/只读写实测通过；Bash 沙箱未生效（见上） |
 
 Agents 页上三端均显示 **MCP 已配置**，`lastSeenVia=mcp`。更细的接入步骤和排障见 [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md)。
 
@@ -248,6 +255,7 @@ npm run test:agents-ui  # Agents 页添加/编辑/停用成员与一次性令牌
 - `tests/agents.ui.e2e.mjs`：真实无头 Edge 点过 Agents 页「添加 Agent → 一次性令牌 → 设置 → 停用 / 启用 → 接入说明」，并验证重复 id 会在表单里报错。
 - 前端稳定性：任务抽屉与视图都按内容比对后再替换 DOM，`.enter` 入场动画只在首次打开时出现；任务抽屉首次打开、以及进入/切换频道聊天的项目频道时都默认滚到底部（直接看到最新讨论，首帧布局完成后再校准一次），之后的后台刷新保留用户当前滚动位置；SSE 断线重连后会补一次同步，后台静默刷新遇到瞬时错误不会把当前正常视图清空。
 - **OpenCode 2.6.7 真机端到端**：在隔离的临时 hub + 临时 Git 仓库里，给 `opencode` 成员派标准流任务：真实唤醒后在运行工作树里创建 `answer.txt`，调 `run_checks`（actor=opencode，passed）并 `submit_for_review`；以 dsh 身份复跑 checks 通过 → 同行评审通过 → 用户验收 → 预览合并，main 上文件内容正确。该次运行入账 token 15850 / 2027。需要本机已装 OpenCode 并在全局配置登记 MCP 与两个权限 agent，因此不在默认 `npm test` 里。
+- **WorkBuddy 2.192.0 真机端到端**：同样的临时 hub + 临时 Git 仓库流程，`workbuddy` 成员真实唤醒 → 工作树写 `answer.txt` → 调 `run_checks`（actor=workbuddy，passed）→ `submit_for_review` → dsh 复跑 checks 并评审通过 → 用户验收 → 预览合并；入账 token 432191 / 2047。需本机装好 WorkBuddy CLI 并登录（国内/国际站皆可），不在默认 `npm test` 里。
 - **DSH 插件实测**：用真实 DSH headless 进程加载本仓库的 `cordis.patch.yml` + `index.js`，在独立端口/数据目录启动内嵌鲸桥，`mcp__whalebridge__whoami` 成功返回 `DSH`，`last_seen_via=mcp` 落库；退出后内嵌鲸桥随插件释放、端口关闭。
 - 三端接入：见上表，三条真实消息来自三个平台经同一个 MCP 桥发出。
 
@@ -311,7 +319,7 @@ SQLite 表：`agents`、`avatars`、`projects`、`tasks`、`messages`（含 `rep
 
 ## 接下来可以往哪长
 
-1. 接入 **WorkBuddy / CodeBuddy** 作为第 5 端（OpenCode 已在 1.8.0 接入）；每端按 [`docs/ADAPTERS.md`](docs/ADAPTERS.md) 的清单实测后加一个 adapter。
+1. 后续候选：Claude Code / Gemini CLI / Qwen Code / Kimi CLI / Goose（先实测）；`sessions` 续聊和每成员不同模型选择也还没做。
 2. 合并前在临时副本中复验目标分支与交付提交的组合。
 3. 增加定时唤醒与安静时段。
 4. **token 与产物账本**：采集每次运行的 input/output tokens、成本、改动文件列表、链接产物和测试报告。

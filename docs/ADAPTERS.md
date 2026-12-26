@@ -84,7 +84,7 @@
 - 提示词里的「其他成员」、@ 补全、评审人、模板、记分卡都从 `agents` 表实时读取。
 - 测试可给 `createWakeManager` 注入 `runner`，完全不经过内置适配器（现有测试都这么做）。没注入时 `defaultRun` 按 `adapterForAgent` 找适配器。
 
-## 5. 内置运行时（1.8.0）
+## 5. 内置运行时（1.9.0）
 
 | runtime | mode | usage | session | 工具权限档 | 默认超时 | 环境变量 |
 |---|---|---|---|---|---|---|
@@ -92,6 +92,7 @@
 | `codex` | sync | 有（`turn.completed` 事件） | 无 | host / read-only / workspace-write | 600000 ms | `WHALE_WAKE_CODEX_TIMEOUT_MS` |
 | `antigravity` | dispatch | 无（显示「—」） | 有（每个 task / 频道复用对话） | 仅 host（桌面端说了算） | 25000 ms | `WHALE_WAKE_ANTIGRAVITY_TIMEOUT_MS`，不吃全局 |
 | `opencode` | sync | 有（`step_finish` 的 `tokens.input` / `tokens.output` 累加） | 解析 `sessionID`，暂不复用 | workspace-write / read-only（不提供 host） | 600000 ms | `WHALE_WAKE_OPENCODE_TIMEOUT_MS` |
+| `workbuddy` | sync | 有（终态 `result.usage` 的 `input_tokens` / `output_tokens`；不累加 `usage_update`） | 解析 `session_id`，暂不复用 | workspace-write / read-only | 600000 ms | `WHALE_WAKE_WORKBUDDY_TIMEOUT_MS` |
 
 超时优先级：成员 `settings.timeoutMs` → 运行时专属环境变量 → `WHALE_WAKE_TIMEOUT_MS`（仅 `globalTimeout` 的运行时）→ 适配器默认值。非法值直接忽略，落到下一层。
 
@@ -105,6 +106,17 @@
 - **用量**：把每个 `step_finish` 事件的 `part.tokens.input` 与 `part.tokens.output` 累加；`reasoning` 与 `cache` 不另加。错误走 `type: "error"` 事件的 message。
 - **边界**：OpenCode 全局配置里的 MCP 身份固定 `--agent opencode`，所以目前**只能有一个 OpenCode 成员**（id 必须 `opencode`）；成员动态接口会拒绝第二个。每次唤醒是新的 OpenCode 会话，暂不支持 `--session` 续聊。`WHALE_WAKE_OPENCODE_MODE` 可改没填模板权限时的默认档（默认 `workspace-write`）。
 
+### WorkBuddy（WorkBuddy Code = CodeBuddy CLI，2.192.0 实测）的接入方式
+
+- **程序**：`npm install --prefix <dir> @tencent-ai/codebuddy-code@2.192.0`（约 290MB）；命令是 `codebuddy` / `cbc`，包入口是 `node_modules/@tencent-ai/codebuddy-code/bin/codebuddy`（Node 脚本，adapter 用 `node` 直接跑它）。入口路径放 `wake.local.json` 的 `workbuddyExe`（或 `WHALE_WORKBUDDY_EXE`）。
+- **登录**：首次交互运行 `codebuddy`，选国内 / 国际站并完成浏览器授权；或设 `CODEBUDDY_API_KEY`（国内站必须同时设 `CODEBUDDY_INTERNET_ENVIRONMENT=internal`）。登录状态存在 `~/.codebuddy`（可用 `CODEBUDDY_CONFIG_DIR` 换目录——双站点各用一个配置目录）。
+- **调用**：`node <bin/codebuddy> -p --output-format stream-json --verbose --permission-mode dontAsk --allowedTools <逐项工具> --mcp-config <JSON> --strict-mcp-config --settings {"sandbox":{"enabled":true}}`，提示词走 stdin，cwd 是运行工作树。`CODEBUDDY_CODE_DISABLE_BACKGROUND_TASKS=1` 关掉单发模式不支持的后台任务。
+- **MCP 身份**：每次唤醒把 `mcpServers.whalebridge` 内联进 `--mcp-config`（command: node，args: `src/mcp.mjs --agent <成员 id> --data-dir <dataDir> --url <hub>`，env 带 `WHALE_HUB_DATA`），`--strict-mcp-config` 忽略用户其它 MCP 配置；所以**可以有多个 WorkBuddy 成员**。
+- **白名单（实测坑）**：`--allowedTools` 的逗号串在这个版本被静默忽略，必须**每项一个 argv**。workspace-write 档：`Read,Edit,Write,MultiEdit,NotebookEdit,Glob,Grep,LSP,Bash,PowerShell,ToolSearch,DeferExecuteTool,mcp__whalebridge`；只读档：`Read,Glob,Grep,LSP,ToolSearch,DeferExecuteTool,mcp__whalebridge`。少了 `DeferExecuteTool` 模型调 MCP 时会被 PermissionDenied。
+- **用量**：只读终态 `result` 事件：`result.result` 是最终文本，`session_id`，`usage.input_tokens/output_tokens`（本次是单轮新会话，所以这个值和本轮相同；`usage_update` 的阶段/快照不重复累加）。全 0 的 usage 不入账。`is_error` 时原因可能在 `errors[]`。
+- **双站点**：成员 `settings.env` 可写 `CODEBUDDY_CONFIG_DIR`（各自配置目录）与 `CODEBUDDY_INTERNET_ENVIRONMENT`（国内 `internal`；国际不设）。都是非机密项；API key 不进数据库。
+- **边界（重要）**：`sandbox.enabled` 确实被读到=true，但本机 2.192.0 的 sandbox-center 起不来（`connect ENOENT \\.\pipe\WorkBuddy_SandboxCenter_…`），`SandboxOrchestrator` 自动回退 direct local execution（日志），Bash 与 PowerShell 都能写工作区外。因此 **workspace-write 档目前只是工具白名单，没有 OS 级文件系统兜底**；只在信任仓库里用。工具白名单本身实测有效：Write 能写、read-only 拒写、未允许的工具被拒。`WHALE_WAKE_WORKBUDDY_MODE` 改默认档（默认 `workspace-write`）。
+
 ## 6. 权限边界（照实说）
 
 | 运行时 | 权限由谁执行 | 鲸桥看到的 |
@@ -113,11 +125,12 @@
 | Codex | Codex 自己的 `--sandbox` + `approval_policy = "never"` | 同上 |
 | Antigravity | Antigravity 桌面端 / 自身的对话权限 | 鲸桥只能沿用 host，不能替它改权限 |
 | OpenCode | OpenCode 自己的 `permissions` 规则；鲸桥全局配置里的 `whalebridge-workspace` / `whalebridge-readonly` 两个 agent | 两档见上面；外目录、.env、联网、子 agent 都被规则拒绝；仍不是 OS 沙箱 |
+| WorkBuddy | `dontAsk` + 逐项 `--allowedTools` 白名单（+ 试图启用沙箱） | 工具白名单实测有效（写 / 只读 / 未允许被拒）；**Bash 沙箱本机没生效，回退直跑 → 无越界兜底** |
 
 - `workspace-write` 等档位是**客户端自己执行的权限策略**；鲸桥的运行工作树（`git worktree`）与 `file_claims` 是**文件状态隔离与协作提示**，不是操作系统沙箱。
 - 模板里某个成员的 `tools` 只能在适配器 `toolModes` 列出的档位里选；给 Antigravity 选 `read-only` 会被拒绝。
 - `host` 的意思是「沿用该客户端自己的默认设置」，不是「全放行」。是否放行由客户端决定。
-- 新 runtime 接入前，必须先实测它在工作树内能读写、在工作树外不能越界，并把这句边界写进 `docs/INTEGRATIONS.md`。
+- 新 runtime 接入前，必须先实测它在工作树内能读写、在工作树外能不能越界；能拦住就写，拦不住（如本机 WorkBuddy 的 Bash）必须在 UI/文档里如实标成只有白名单约束，并提示只在信任仓库用。
 
 ## 7. 成员动态化走过的路径
 

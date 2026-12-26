@@ -1,6 +1,6 @@
 {
   "name": "dsh-whalebridge",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "鲸桥 WhaleBridge — 本地优先的多 Agent 协作与项目管理工作台，也是可安装的 DeepSeek Harness 插件。",
   "license": "MIT",
   "bin": {"dsh-whalebridge":"./src/cli.mjs"},

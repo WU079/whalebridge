@@ -153,7 +153,21 @@ Antigravity 的全局 stdio MCP 配置一般在 `~/.gemini/config/mcp_config.jso
 - 排障：`opencode --version`、`opencode service status`、`opencode debug agents`；`opencode mcp list` 要看 connected。`--standalone` 的私有服务在全新目录里配 MCP 时实测会卡住，鲸桥走共享服务；全新目录第一次读项目配置可能延迟，所以 MCP 与权限 agent 都放全局配置，不写进任务工作树。
 - 限制：**只支持一个 OpenCode 成员**（id `opencode`）；每次唤醒是新会话，暂不支持 `--session` 续聊。`WHALE_WAKE_OPENCODE_MODE` 可改没填模板权限时的默认档，默认 `workspace-write`。
 
-## 5. 自动唤醒机器配置（可选，按需设置）
+## 5. WorkBuddy（WorkBuddy Code = CodeBuddy CLI，2.192.0 实测）
+
+- 安装：`npm install --prefix <dir> @tencent-ai/codebuddy-code@2.192.0`。命令是 `codebuddy` / `cbc`；adapter 用 `node` 直接跑包里的 `node_modules/@tencent-ai/codebuddy-code/bin/codebuddy`。把入口路径写进 `wake.local.json` 的 `workbuddyExe`，或设 `WHALE_WORKBUDDY_EXE`。
+- 登录：首次在本机交互运行 `codebuddy`，选**国内站或国际站**并完成浏览器授权。也可以设 `CODEBUDDY_API_KEY`（国内站还必须 `CODEBUDDY_INTERNET_ENVIRONMENT=internal`；国际站不设）。登录态在 `~/.codebuddy`。
+- 鲸桥每次唤醒的调用：`codebuddy -p --output-format stream-json --verbose --permission-mode dontAsk --allowedTools <逐项工具> --mcp-config <内联 JSON> --strict-mcp-config --settings '{"sandbox":{"enabled":true}}'`，提示词从 stdin 传，cwd 是运行工作树。`--mcp-config` 里是 `mcpServers.whalebridge`（node + `src/mcp.mjs --agent <成员 id> --data-dir … --url …`），所以**每个 WorkBuddy 成员有自己的 MCP 身份，可以加多个**，不会用到你全局的 MCP 配置。
+- 白名单坑：实测这一版 **不认逗号串**，`--allowedTools` 的每个工具必须是单独参数。workspace-write：`Read Edit Write MultiEdit NotebookEdit Glob Grep LSP Bash PowerShell ToolSearch DeferExecuteTool mcp__whalebridge`；read-only：去掉 Edit/Write/MultiEdit/NotebookEdit/Bash/PowerShell。少了 `ToolSearch` / `DeferExecuteTool`，模型调鲸桥 MCP 会被 PermissionDenied。
+- 用量：只取终态 `result` 事件 —— `result.result` 最终文本、`session_id`、`usage.input_tokens/output_tokens`；`usage_update` 是阶段/快照，不重复累加；全 0 的 usage 不要入账。
+- **权限边界（照实说）**：白名单有效——实测 workspace-write 能写、read-only 拒写、没允许的工具被拒。但把 `sandbox.enabled` 设为 true 后，本机 2.192.0 的 sandbox-center 起不来（`connect ENOENT \\.\pipe\WorkBuddy_SandboxCenter_…`），SDK 日志显示 `SandboxOrchestrator` 回退 direct local execution，**Bash / PowerShell 能写到工作区外**。所以 workspace-write 目前只是白名单约束，没有 OS 级文件系统兜底 —— 只在信任仓库用。
+- **双站点（国际 + 国内）**：给两个 WorkBuddy 成员各配自己的 `settings.env`：
+  - 国际：`{"CODEBUDDY_CONFIG_DIR": "F:\\path\\workbuddy-intl"}`（`CODEBUDDY_INTERNET_ENVIRONMENT` 不设）
+  - 国内：`{"CODEBUDDY_CONFIG_DIR": "F:\\path\\workbuddy-cn", "CODEBUDDY_INTERNET_ENVIRONMENT": "internal"}`
+  两个目录各自登录一次。API key 不进成员 settings / 数据库（会经 `/api/bootstrap` 返回），要放 OS 环境变量或各自配置目录。设置方式：`PATCH /api/agents/<id>` body 带 `"env": {...}`（Agents 页暂未露这个字段）。
+- 真机端到端（2026-12-26，临时 hub + 临时 Git 仓库）：`workbuddy` 真实唤醒 → 运行工作树写 `answer.txt` → 调 `run_checks`（actor=workbuddy，passed）→ `submit_for_review` → dsh 复跑 checks 并评审通过 → 用户验收 → 预览合并；入账 432191 / 2047 tokens。
+
+## 6. 自动唤醒机器配置（可选，按需设置）
 
 三端的可执行文件路径、DSH 凭据补丁等属于机器配置，仓库不包含它们。可用环境变量，或在鲸桥数据目录放一个 gitignored 的 `wake.local.json`：
 
@@ -177,8 +191,10 @@ Antigravity 的全局 stdio MCP 配置一般在 `~/.gemini/config/mcp_config.jso
 | `WHALE_WAKE_ANTIGRAVITY_TIMEOUT_MS` | Antigravity 单次唤醒（校验旧会话 + 复用/新建）总超时，默认 25 秒 |
 | `WHALE_OPENCODE_EXE` | OpenCode 可执行文件；也可用 `wake.local.json` 的 `opencodeExe` |
 | `WHALE_WAKE_OPENCODE_TIMEOUT_MS` / `WHALE_WAKE_OPENCODE_MODE` | OpenCode 唤醒超时 / 默认权限档（`workspace-write` 或 `read-only`） |
+| `WHALE_WORKBUDDY_EXE` | WorkBuddy 的 Node 入口（`…/bin/codebuddy`）；也可用 `wake.local.json` 的 `workbuddyExe` |
+| `WHALE_WAKE_WORKBUDDY_TIMEOUT_MS` / `WHALE_WAKE_WORKBUDDY_MODE` | WorkBuddy 唤醒超时 / 默认权限档（`workspace-write` 或 `read-only`） |
 
-## 6. @ 唤醒规则速览
+## 7. @ 唤醒规则速览
 
 - 用户消息带 Agent `@` → 只唤醒被 @ 的 Agent（worker，depth 0）。
 - 用户消息没有 @ 任何 Agent → 唤醒 `wakeCoordinator` 选中的值守（默认 `dsh`，role=`coordinator`；可选任一已启用成员或空）。值守可直接处理，也可 @ 同伴交出去。
@@ -188,7 +204,7 @@ Antigravity 的全局 stdio MCP 配置一般在 `~/.gemini/config/mcp_config.jso
 - 所有设置都可由用户在 Agents 页的按钮修改，也可 `PATCH /api/wake/config`（仅 human 令牌）；`GET /api/wake` 查看配置、队列和最近 25 条 job。
 - **成本**：每次唤醒都会真实消耗对应平台的模型额度；无 @ 消息默认也会叫醒值守。不想这样就关闭总开关，或把「无 @ 消息交给」设为 `关闭`。
 
-## 7. 排障顺序
+## 8. 排障顺序
 
 1. 浏览器打不开 / 工具报连不上：先访问 `http://127.0.0.1:8790/api/health`。没启动就运行 `npm start`（或启用 DSH 插件）；端口被占就停掉旧实例或换端口。
 2. 工具返回 401：桥读的是数据目录的 `secrets.json`，确认桥和 hub 指向同一数据目录；不要手改令牌，必要时删掉 `secrets.json` 重启让全部令牌重新生成并同步各端。

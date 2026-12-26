@@ -1068,7 +1068,7 @@ export function createDomain(db, { projectRoot = null, dataDir, onMention = null
   function normalizeAgentSettings(patch = {}, current = {}) {
     const next = { ...current };
     const input = { ...(patch.settings && typeof patch.settings === 'object' && !Array.isArray(patch.settings) ? patch.settings : {}) };
-    for (const key of ['model', 'timeoutMs']) if (Object.prototype.hasOwnProperty.call(patch, key)) input[key] = patch[key];
+    for (const key of ['model', 'timeoutMs', 'env']) if (Object.prototype.hasOwnProperty.call(patch, key)) input[key] = patch[key];
     if (Object.prototype.hasOwnProperty.call(input, 'model')) {
       const raw = input.model;
       if (raw === null || raw === '' || raw === undefined) delete next.model;
@@ -1082,6 +1082,19 @@ export function createDomain(db, { projectRoot = null, dataDir, onMention = null
         const n = Number(raw);
         if (!Number.isFinite(n) || n < 1000 || n > 3600000) throw new HubError('timeoutMs 需要是 1000–3600000 之间的数字（毫秒）。', 400, 'validation_error');
         next.timeoutMs = Math.floor(n);
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(input, 'env')) {
+      if (input.env === null) delete next.env;
+      else if (typeof input.env !== 'object' || Array.isArray(input.env)) throw new HubError('settings.env 需要是 \"键\": \"值\" 的对象。', 400, 'validation_error');
+      else {
+        // Non-secret, runtime-specific overrides only (see adapters/workbuddy.mjs).
+        const cleaned = {};
+        for (const key of ['CODEBUDDY_CONFIG_DIR', 'CODEBUDDY_INTERNET_ENVIRONMENT']) {
+          const value = input.env[key];
+          if (typeof value === 'string' && value.trim()) cleaned[key] = value.trim().slice(0, 500);
+        }
+        if (Object.keys(cleaned).length) next.env = cleaned; else delete next.env;
       }
     }
     return next;
@@ -1150,7 +1163,7 @@ export function createDomain(db, { projectRoot = null, dataDir, onMention = null
     if (Object.prototype.hasOwnProperty.call(patch, 'description')) {
       sets.push('description = ?'); args.push(text(patch.description, 'description', { max: 300, fallback: '' }));
     }
-    if (['model', 'timeoutMs', 'settings'].some((k) => Object.prototype.hasOwnProperty.call(patch, k))) {
+    if (['model', 'timeoutMs', 'settings', 'env'].some((k) => Object.prototype.hasOwnProperty.call(patch, k))) {
       const current = parseJson(row.settings, {}) || {};
       const merged = normalizeAgentSettings(patch, current);
       sets.push('settings = ?'); args.push(JSON.stringify(merged));
