@@ -1,10 +1,10 @@
 // DSH web bundle. Consume the host React instance and the session's native projection.
 window.__ModuleLoader__.load({
-  id:'dsh-whalebridge',
+  id:'@qinchengwu/dsh-whalebridge',
   meta:()=>({stylesheets:{}}),
   factory:require=>{
     const {createElement:h,useState,useRef,useEffect}=require('react');
-    const key='dsh-whalebridge',kind='whalebridge',commandId='whalebridge.open';
+    const key='@qinchengwu/dsh-whalebridge',kind='whalebridge',commandId='whalebridge.open';
     const title=()=> '鲸桥 · WhaleBridge';
     const style={padding:12,display:'grid',gap:10,alignContent:'start',height:'100%',overflow:'auto',overflowWrap:'anywhere',fontSize:13};
     const field={padding:'7px 9px',border:'1px solid #81959b70',borderRadius:8,color:'inherit',background:'transparent',minWidth:0};

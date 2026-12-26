@@ -1,5 +1,5 @@
 {
-  "name": "dsh-whalebridge",
+  "name": "@qinchengwu/dsh-whalebridge",
   "version": "1.9.0",
   "description": "鲸桥 WhaleBridge — 本地优先的多 Agent 协作与项目管理工作台，也是可安装的 DeepSeek Harness 插件。",
   "license": "MIT",

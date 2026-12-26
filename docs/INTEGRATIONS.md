@@ -22,7 +22,7 @@ Antigravity  → whalebridge MCP      →  node src/mcp.mjs --agent antigravity 
 仓库根目录就是一个可安装的 DSH bundle：`package.json` 的 `dsh.bundle` → `cordis.patch.yml` → `index.js`。
 
 ```sh
-dsh plugin --profile desktop add dsh-whalebridge
+dsh plugin --profile desktop add "@qinchengwu/dsh-whalebridge"
 ```
 
 也可以装 GitHub 源码：`dsh plugin --profile desktop add github:WU079/whalebridge`。（Web 版 profile 是 `web`；也可以把仓库克隆到本地后用 DSH 的 Plugins → Add plugin 选择该目录。）

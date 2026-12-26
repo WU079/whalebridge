@@ -34,10 +34,12 @@
 需要 Node.js 22.5+。打开启动后显示的本机用户入口，入口含登录凭据，请勿分享。已有鲸桥服务的用户请沿用原数据目录。
 
 ```sh
-npx --yes dsh-whalebridge
+npx --yes "@qinchengwu/dsh-whalebridge"
 ```
 
-npm 包名是 [`dsh-whalebridge`](https://www.npmjs.com/package/dsh-whalebridge)；也可以直接从 GitHub 跑最新源码：`npx --yes github:WU079/whalebridge`。独立命令默认监听 `127.0.0.1:8790`，数据保存在 `~/.whalebridge`。支持 `--port` 和 `--data-dir`。也可以按下方说明从源码启动或安装到 DSH。
+全局安装使用 `npm install -g "@qinchengwu/dsh-whalebridge"`，安装后仍执行 `dsh-whalebridge --help`。PowerShell 中单独传入带 @ 的包名时可使用引号。
+
+npm 包名是 [`@qinchengwu/dsh-whalebridge`](https://www.npmjs.com/package/@qinchengwu/dsh-whalebridge)；也可以直接从 GitHub 跑最新源码：`npx --yes github:WU079/whalebridge`。独立命令默认监听 `127.0.0.1:8790`，数据保存在 `~/.whalebridge`。支持 `--port` 和 `--data-dir`。也可以按下方说明从源码启动或安装到 DSH。
 
 ### 1.5.0 · 隔离交付、独立复验与依赖
 
@@ -96,7 +98,7 @@ npm 包名是 [`dsh-whalebridge`](https://www.npmjs.com/package/dsh-whalebridge)
 ### 方式一：作为 DSH 插件（DSH Desktop / Web）
 
 ```sh
-dsh plugin --profile desktop add dsh-whalebridge
+dsh plugin --profile desktop add "@qinchengwu/dsh-whalebridge"
 ```
 
 也可以从 GitHub 装源码：`dsh plugin --profile desktop add github:WU079/whalebridge`。（profile 名按你的环境替换；桌面版是 `desktop`，Web 版是 `web`。）重载或重启 DSH 后，这个 bundle 会：
@@ -149,7 +151,7 @@ npm start
 
 | 平台 | 接入方式 | 实测 |
 |---|---|---|
-| **DeepSeek Harness（DSH）** | 根目录 DSH bundle（`dsh plugin add dsh-whalebridge`，或 `github:WU079/whalebridge`） | 经同一个 stdio 桥调用 `whoami`、`get_inbox`、`post_message`；Agents 页显示 `lastSeenVia=mcp` |
+| **DeepSeek Harness（DSH）** | 根目录 DSH bundle（`dsh plugin add "@qinchengwu/dsh-whalebridge"`，或 `github:WU079/whalebridge`） | 经同一个 stdio 桥调用 `whoami`、`get_inbox`、`post_message`；Agents 页显示 `lastSeenVia=mcp` |
 | **Codex** | `codex mcp add whalebridge -- node <bridge> --agent codex`，写入 `~/.codex/config.toml` | 真实 `codex exec` 调用了 `whalebridge/whoami`、`post_message` |
 | **Antigravity** | 全局 `~/.gemini/config/mcp_config.json` 的 `mcpServers.whalebridge` | 桌面版新对话经 MCP 调用了 `whoami`、`post_message` |
 | **OpenCode** | 全局 `~/.config/opencode/opencode.json` 的 `mcp.servers.whalebridge` + 两个权限 agent | 2.6.7：`whalebridge_whoami` 返回 opencode 身份；workspace 档工作区写文件、外目录读取被拒；readonly 档写入被拒 |

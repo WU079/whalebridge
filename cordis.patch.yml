@@ -2,6 +2,6 @@
 # MCP tools on the `whalebridge` server namespace. Installed by `dsh plugin add`.
 - insert:
     - id: whalebridge
-      name: 'dsh-whalebridge'
+      name: '@qinchengwu/dsh-whalebridge'
       config:
         enabled: true
