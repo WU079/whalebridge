@@ -16,7 +16,7 @@ export function teamViews({state,ui,api,agentList,actorById,avatar,agentOptions,
 
   function roster(team) {
     const member=(role,id)=>{
-      const config=team.agents[id];
+      const config=team.agents?.[id] || {};
       return `<div class="crew-member">
         ${avatar(actorById(id),'sm')}
         <div><b>${name(id)}</b><span class="crew-role">${role}</span>
@@ -92,7 +92,8 @@ export function teamViews({state,ui,api,agentList,actorById,avatar,agentOptions,
     const assignee=team?.assignee||agents[0].id;
     const member=agent=>{
       const id=agent.id,config=team?.agents?.[id];
-      const modes=id==='antigravity'?['host']:['host','read-only','workspace-write'];
+      const rt=(state.runtimes||[]).find(r=>r.id===(agent.runtime||id));
+      const modes=rt?.toolModes?.length?rt.toolModes:['host'];
       const options=modes.map(mode=>`<option value="${mode}" ${mode===config?.tools?'selected':''}>${toolName(mode)}</option>`).join('');
       return `<div class="crew-agent">
         <div class="crew-identity">${avatar(agent,'sm')}<div><b>${name(id)}</b><small>${esc(agent.handle)}</small></div></div>
@@ -101,7 +102,7 @@ export function teamViews({state,ui,api,agentList,actorById,avatar,agentOptions,
             placeholder="${ui('沿用默认模型','Default model')}"></div>
         <div class="field"><label for="tools-${id}">${ui('工具权限','Tool access')}</label>
           <select class="select" id="tools-${id}" ${modes.length===1?'disabled':''}>${options}</select></div>
-        ${id==='antigravity'?'':`<div class="crew-cost"><small>${ui('可选单价 · 元 / 百万 tokens','Optional CNY / 1M tokens')}</small>
+        ${rt?.usage===false?'':`<div class="crew-cost"><small>${ui('可选单价 · 元 / 百万 tokens','Optional CNY / 1M tokens')}</small>
           ${['input','output'].map((k,i)=>`<label>${i?ui('输出','Out'):ui('输入','In')}
             <input class="input" id="rate-${k}-${id}" type="number" min="0" step="any" value="${esc(String(config?.rates?.[k]??''))}"></label>`).join('')}</div>`}
       </div>`;
@@ -117,8 +118,8 @@ export function teamViews({state,ui,api,agentList,actorById,avatar,agentOptions,
         <div class="field"><label for="crew-owner">${ui('执行人','Assignee')}</label><select class="select" id="crew-owner">${agentOptions(assignee)}</select></div>
         <div class="field" id="crew-review-field"><label for="crew-review">${ui('评审人','Reviewer')}</label><select class="select" id="crew-review"></select></div>
       </div>
-      <p class="crew-hint">${ui('模型名称需由对应客户端支持。宿主默认沿用现有工具权限，Antigravity 由桌面端控制。',
-        'Use model IDs supported by each client. Host default keeps the existing permissions. Antigravity manages tool access in its desktop app.')}</p>
+      <p class="crew-hint">${ui('模型名称需由对应客户端支持。宿主默认沿用现有工具权限；只支持 host 的运行时（如 Antigravity 桌面端）由客户端自己管控。',
+        'Use model IDs supported by each client. Host default keeps the existing permissions; runtimes with only host mode (such as Antigravity desktop) manage access in their own client.')}</p>
       ${agents.map(member).join('')}`;
     const footer=`<button type="button" class="btn btn-ghost" data-action="close-modal">${ui('取消','Cancel')}</button>
       <button class="btn btn-primary" type="submit">${ui('保存模板','Save template')}</button>`;

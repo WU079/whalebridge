@@ -9,6 +9,7 @@ import { EventEmitter } from 'node:events';
 
 import { HubError } from './errors.mjs';
 export { HubError };
+import { ADAPTER_LIST, getAdapter } from './adapters/index.mjs';
 
 export const TASK_STATUSES = ['backlog', 'ready', 'in_progress', 'review', 'done'];
 export const TASK_STATUS_LABELS = {
@@ -135,6 +136,11 @@ export function createDomain(db, { projectRoot = null, dataDir, onMention = null
       out.lastSeenVia = row.last_seen_via || null;
       out.online = row.kind === 'human' ? true : Boolean(seen && Date.now() - seen < 15 * 60 * 1000);
     }
+    if (row.kind === 'agent') {
+      out.runtime = row.runtime || row.id;
+      out.enabled = row.enabled !== 0;
+      out.settings = parseJson(row.settings, {});
+    }
     return out;
   }
 
@@ -152,7 +158,8 @@ export function createDomain(db, { projectRoot = null, dataDir, onMention = null
       throw new HubError(`${field} 不能为空。`, 400, 'validation_error');
     }
     const row = resolveActorRef(value);
-    if (!row || row.kind !== 'agent') throw new HubError(`${field} 必须是平台里的 Agent（dsh / codex / antigravity）。`, 400, 'validation_error');
+    if (!row || row.kind !== 'agent') throw new HubError(`${field} 必须是平台里的 Agent 成员。`, 400, 'validation_error');
+    if (row.enabled === 0) throw new HubError(`${field} 指向的成员已停用，请先启用或换一位。`, 400, 'validation_error');
     return row.id;
   }
 
@@ -338,13 +345,14 @@ export function createDomain(db, { projectRoot = null, dataDir, onMention = null
   }
 
   function resolveMentionIds(body, explicit) {
-    const actors = db.prepare('SELECT id, name, handle, kind FROM agents').all().filter((a) => a.kind === 'human' || a.kind === 'agent');
+    const all = db.prepare('SELECT id, name, handle, kind, enabled FROM agents').all();
+    const actors = all.filter((a) => a.kind === 'human' || (a.kind === 'agent' && a.enabled !== 0));
     const ids = new Set();
     if (Array.isArray(explicit)) {
       for (const item of explicit) {
         const found = actors.find((a) => a.id.toLowerCase() === String(item).toLowerCase()
           || a.handle.slice(1).toLowerCase() === String(item).replace(/^@/, '').toLowerCase());
-        if (!found) throw new HubError(`mentions 里的「${item}」不是鲸桥成员。可用 id：dsh / codex / antigravity / human。`, 400, 'validation_error');
+        if (!found) throw new HubError(`mentions 里的「${item}」不是可用成员。可用 id：${actors.map((a) => a.id).join(' / ')}。`, 400, 'validation_error');
         ids.add(found.id);
       }
     } else if (explicit !== undefined && explicit !== null) {
@@ -1057,6 +1065,98 @@ export function createDomain(db, { projectRoot = null, dataDir, onMention = null
     return listAgents().find((x) => x.id === agentId);
   }
 
+  function normalizeAgentSettings(patch = {}, current = {}) {
+    const next = { ...current };
+    const input = { ...(patch.settings && typeof patch.settings === 'object' && !Array.isArray(patch.settings) ? patch.settings : {}) };
+    for (const key of ['model', 'timeoutMs']) if (Object.prototype.hasOwnProperty.call(patch, key)) input[key] = patch[key];
+    if (Object.prototype.hasOwnProperty.call(input, 'model')) {
+      const raw = input.model;
+      if (raw === null || raw === '' || raw === undefined) delete next.model;
+      else if (typeof raw !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/.test(raw.trim())) throw new HubError('模型 ID 无效，请检查格式和长度。', 400, 'validation_error');
+      else next.model = raw.trim();
+    }
+    if (Object.prototype.hasOwnProperty.call(input, 'timeoutMs')) {
+      const raw = input.timeoutMs;
+      if (raw === null || raw === '' || raw === 0) delete next.timeoutMs;
+      else {
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n < 1000 || n > 3600000) throw new HubError('timeoutMs 需要是 1000–3600000 之间的数字（毫秒）。', 400, 'validation_error');
+        next.timeoutMs = Math.floor(n);
+      }
+    }
+    return next;
+  }
+
+  function createAgent(actor, input = {}) {
+    requireHuman(actor);
+    const runtime = String(input.runtime || '').trim();
+    const adapter = getAdapter(runtime);
+    if (!adapter) throw new HubError(`未知运行时「${runtime || '空'}」，可用：${ADAPTER_LIST.map((a) => a.id).join(' / ')}。`, 400, 'validation_error');
+    const id = String(input.id || runtime).trim().toLowerCase();
+    if (!/^[a-z][a-z0-9_-]{1,23}$/.test(id)) throw new HubError('成员 id 需以小写字母开头、2–24 位，只含小写字母、数字、下划线和短横线。', 400, 'validation_error');
+    const existing = db.prepare('SELECT id, name, handle FROM agents').all();
+    if (existing.some((a) => a.id.toLowerCase() === id)) throw new HubError(`成员 id「${id}」已被占用。`, 409, 'conflict');
+    const name = text(input.name, '显示名', { required: true, max: 20 }).normalize('NFKC');
+    if (!/^[\p{L}\p{N}_-]{1,20}$/u.test(name)) throw new HubError('显示名限 1–20 个文字、数字、下划线或短横线。', 400, 'validation_error');
+    if (existing.some((a) => a.name.toLowerCase() === name.toLowerCase())) throw new HubError('显示名与其他成员重复。', 409, 'conflict');
+    let handle = input.handle === undefined || input.handle === '' ? '@' + name : String(input.handle).trim();
+    if (!handle.startsWith('@')) handle = '@' + handle;
+    if (!/^@[\p{L}\p{N}_-]{1,24}$/u.test(handle)) throw new HubError('handle 需以 @ 开头，后接 1–24 个文字、数字、下划线或短横线。', 400, 'validation_error');
+    if (existing.some((a) => a.handle.toLowerCase() === handle.toLowerCase())) throw new HubError('handle 与其他成员重复。', 409, 'conflict');
+    const palette = ['#59d6e6', '#65e0a5', '#c49bff', '#78a9ff', '#ffbd73', '#ff8195'];
+    const count = db.prepare("SELECT COUNT(*) AS c FROM agents WHERE kind = 'agent'").get().c;
+    const color = typeof input.color === 'string' && /^#[a-f0-9]{6}$/i.test(input.color) ? input.color : palette[count % palette.length];
+    const capabilities = Array.isArray(input.capabilities)
+      ? input.capabilities.map((c) => String(c).trim().slice(0, 16)).filter(Boolean).slice(0, 8)
+      : [...(adapter.capabilities || [])];
+    const settings = normalizeAgentSettings(input, {});
+    const now = iso();
+    db.prepare(`INSERT INTO agents (id, name, handle, kind, role, description, color, glyph, capabilities, runtime, enabled, settings, created_at)
+      VALUES (?, ?, ?, 'agent', ?, ?, ?, ?, ?, ?, 1, ?, ?)`).run(
+      id, name, handle, text(input.role, 'role', { max: 80, fallback: adapter.role || adapter.name || '' }),
+      text(input.description, 'description', { max: 300, fallback: adapter.description || adapter.summary || '' }),
+      color, [...name][0], JSON.stringify(capabilities), runtime, JSON.stringify(settings), now);
+    db.prepare(`INSERT INTO integrations (agent_id, configured, method) VALUES (?, 0, 'MCP (stdio)') ON CONFLICT(agent_id) DO NOTHING`).run(id);
+    addActivity('agent.created', { actorId: actor.id, summary: `新增 Agent「${name}」· 运行时 ${adapter.name}` });
+    emit({ type: 'agent.updated', agentId: id });
+    return listAgents().find((x) => x.id === id);
+  }
+
+  function updateAgent(actor, agentId, patch = {}) {
+    requireHuman(actor);
+    const row = actorRow(agentId);
+    if (!row || row.kind !== 'agent') throw new HubError('成员不存在。', 404, 'not_found');
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new HubError('需要 JSON 对象。', 400, 'validation_error');
+    const sets = []; const args = [];
+    const others = db.prepare('SELECT id, name, handle FROM agents WHERE id <> ?').all(agentId);
+    if (Object.prototype.hasOwnProperty.call(patch, 'enabled')) {
+      if (typeof patch.enabled !== 'boolean') throw new HubError('enabled 需要是布尔值。', 400, 'validation_error');
+      sets.push('enabled = ?'); args.push(patch.enabled ? 1 : 0);
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'name')) {
+      const name = text(patch.name, '显示名', { required: true, max: 20 }).normalize('NFKC');
+      if (!/^[\p{L}\p{N}_-]{1,20}$/u.test(name)) throw new HubError('显示名限 1–20 个文字、数字、下划线或短横线。', 400, 'validation_error');
+      if (others.some((a) => [a.id, a.name, a.handle.slice(1)].some((v) => v.toLowerCase() === name.toLowerCase()))) throw new HubError('显示名与其他成员的名称或固定标识重复。', 409, 'conflict');
+      sets.push('name = ?', 'glyph = ?'); args.push(name, [...name][0]);
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'role')) {
+      sets.push('role = ?'); args.push(text(patch.role, 'role', { max: 80, fallback: '' }));
+    }
+    if (Object.prototype.hasOwnProperty.call(patch, 'description')) {
+      sets.push('description = ?'); args.push(text(patch.description, 'description', { max: 300, fallback: '' }));
+    }
+    if (['model', 'timeoutMs', 'settings'].some((k) => Object.prototype.hasOwnProperty.call(patch, k))) {
+      const current = parseJson(row.settings, {}) || {};
+      const merged = normalizeAgentSettings(patch, current);
+      sets.push('settings = ?'); args.push(JSON.stringify(merged));
+    }
+    if (!sets.length) throw new HubError('没有可更新的字段。', 400, 'validation_error');
+    db.prepare(`UPDATE agents SET ${sets.join(', ')} WHERE id = ?`).run(...args, agentId);
+    addActivity('agent.updated', { actorId: actor.id, summary: `成员「${row.name}」的设置已更新` });
+    emit({ type: 'agent.updated', agentId });
+    return listAgents().find((x) => x.id === agentId);
+  }
+
   function markSeen(actor, via = 'mcp') {
     if (!actor || actor.kind === 'system') return;
     const row = actorRow(actor.id);
@@ -1320,7 +1420,7 @@ export function createDomain(db, { projectRoot = null, dataDir, onMention = null
   return {
     transaction:transition, insertMessage, setWorkspace(value){workspace=value;},
     db, emitter, on: emitter.on.bind(emitter), emit,
-    actorRow, actorOut, resolveActorRef, listAgents, markSeen, setIntegration,
+    actorRow, actorOut, resolveActorRef, listAgents, markSeen, setIntegration, createAgent, updateAgent,
     setWorkflowHook(fn) { workflowHook = fn; },
     setOnMention(fn) { mentionHook = typeof fn === 'function' ? fn : null; },
     setOnHumanMention(fn) { mentionHook = typeof fn === 'function' ? fn : null; },

@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const SCHEMA_VERSION = '11';
+export const SCHEMA_VERSION = '12';
 
 export const ACTORS = [
   {
@@ -88,6 +88,9 @@ function migrate(db) {
       color TEXT NOT NULL DEFAULT '#59d6e6',
       glyph TEXT NOT NULL DEFAULT '?',
       capabilities TEXT NOT NULL DEFAULT '[]',
+      runtime TEXT,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      settings TEXT NOT NULL DEFAULT '{}',
       token_hash TEXT,
       last_seen_at TEXT,
       last_seen_via TEXT,
@@ -292,6 +295,11 @@ function migrate(db) {
       UPDATE agents SET inbox_cursor = COALESCE((SELECT max(id) FROM messages WHERE created_at <= agents.last_seen_at), 0);
       COMMIT;`);
   }
+  // v12: member identity and runtime adapter are separate. Additive only; never
+  // touch names, handles, notes or any other user-edited field.
+  for (const [column, ddl] of [['runtime', 'runtime TEXT'], ['enabled', 'enabled INTEGER NOT NULL DEFAULT 1'], ['settings', "settings TEXT NOT NULL DEFAULT '{}'"]]) {
+    if (!db.prepare('PRAGMA table_info(agents)').all().some(c => c.name === column)) db.exec(`ALTER TABLE agents ADD COLUMN ${ddl}`);
+  }
   const upsertAgent = db.prepare(`
     INSERT INTO agents (id, name, handle, kind, role, description, color, glyph, capabilities, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -312,6 +320,9 @@ function migrate(db) {
     ON CONFLICT(agent_id) DO NOTHING
   `);
   for (const a of ACTORS.filter((x) => x.kind === 'agent')) upsertIntegration.run(a.id);
+  // Existing rows keep the three built-in ids as their runtime; user edits to
+  // name / handle / notes above are never overwritten (INSERT ... DO NOTHING).
+  db.exec("UPDATE agents SET runtime = id WHERE kind = 'agent' AND (runtime IS NULL OR runtime = '')");
   db.prepare(`INSERT INTO meta (key, value) VALUES ('wakeEnabled', '1') ON CONFLICT(key) DO NOTHING`).run();
   db.prepare(`INSERT INTO meta (key, value) VALUES ('wakeCoordinator', 'dsh') ON CONFLICT(key) DO NOTHING`).run();
   db.prepare(`INSERT INTO meta (key, value) VALUES ('wakeAgentWake', '1') ON CONFLICT(key) DO NOTHING`).run();

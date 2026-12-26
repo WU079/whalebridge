@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ACTORS } from './db.mjs';
 
 export function sha256Hex(value) {
   return crypto.createHash('sha256').update(String(value)).digest('hex');
@@ -44,8 +43,11 @@ export function ensureSecrets(dataDir, db) {
     changed = true;
   }
   const update = db.prepare('UPDATE agents SET token_hash = ? WHERE id = ?');
-  for (const a of ACTORS) {
-    if (a.kind !== 'human' && a.kind !== 'agent') continue;
+  // Token owners are read from the agents table, not from a hardcoded actor list:
+  // members added later must get their own MCP token on the next ensureSecrets call.
+  const members = db.prepare(`SELECT id, kind FROM agents WHERE kind IN ('human','agent')
+    ORDER BY CASE kind WHEN 'human' THEN 0 ELSE 1 END, rowid`).all();
+  for (const a of members) {
     const prefix = a.kind === 'human' ? 'human' : a.id;
     if (a.kind === 'human') {
       if (!secrets.humanToken) { secrets.humanToken = newToken(prefix); changed = true; }

@@ -1,7 +1,10 @@
 import {randomUUID} from 'node:crypto';
 import {HubError} from './errors.mjs';
+import {getAdapter} from './adapters/index.mjs';
+import {cliMeter} from './adapters/meter.mjs';
 
-const members=['dsh','codex','antigravity'];
+export {cliMeter};
+
 function check(condition,message,status=400){
   if(!condition)throw new HubError(message,status,'teams');
 }
@@ -10,16 +13,22 @@ function model(value){
   check(typeof value==='string'&&(!value||/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/.test(value)),'模型 ID 无效，请检查格式和长度。');
   return value;
 }
-function settings(input){
+
+// Template members are read from the agents table at validation time. Disabled
+// members cannot be picked for new dispatches; historical snapshots stay readable.
+function settings(input, rows){
   const {assignee,workflowId}=input;
   const reviewer=workflowId==='direct'?null:input.reviewer;
-  check(['standard','direct'].includes(workflowId)&&members.includes(assignee),'请选择有效工作流和执行者。');
-  check(workflowId==='direct'||(members.includes(reviewer)&&reviewer!==assignee),'评审人与执行者必须不同。');
+  const ids=rows.map(r=>r.id);
+  check(['standard','direct'].includes(workflowId)&&ids.includes(assignee),'请选择有效工作流和执行者。');
+  check(workflowId==='direct'||(ids.includes(reviewer)&&reviewer!==assignee),'评审人与执行者必须不同。');
   const agents={};
-  for(const id of members){
+  for(const row of rows){
+    const id=row.id;
     const entry=input.agents?.[id]||{};
     const tools=entry.tools??'host';
-    check(tools==='host'||(id!=='antigravity'&&['read-only','workspace-write'].includes(tools)),'不支持该权限设置。');
+    const modes=getAdapter(row.runtime||id)?.toolModes||['host'];
+    check(tools==='host'||modes.includes(tools),'不支持该权限设置。');
     const rates=entry.rates??null;
     if(rates!==null)check(['input','output'].every(k=>Number.isFinite(rates[k])&&rates[k]>=0&&rates[k]<=1e6),'请同时填写有效的输入、输出单价。');
     agents[id]={tools,model:model(entry.model??''),...(rates?{rates:{input:rates.input,output:rates.output}}:{})};
@@ -39,6 +48,8 @@ export function estimateCny(policy,i,o){
 }
 
 export function createTeams(db,emit){
+  const memberRows=()=>db.prepare("SELECT id, runtime, enabled FROM agents WHERE kind='agent' ORDER BY rowid, id").all();
+
   function snapshot(id,revision){
     check(typeof id==='string','团队模板编号无效。');
     const row=db.prepare('SELECT * FROM team_templates WHERE id=?').get(id);
@@ -48,7 +59,7 @@ export function createTeams(db,emit){
   function view(actor){
     human(actor);
     const teams=db.prepare('SELECT * FROM team_templates ORDER BY updated_at DESC,id').all().map(decode);
-    const agents=new Map(members.map(agentId=>[agentId,{agentId,...empty()}]));
+    const agents=new Map(memberRows().map(row=>[row.id,{agentId:row.id,...empty()}]));
     const groups=new Map(teams.map(t=>[t.id,{teamId:t.id,name:t.name,...empty()}]));
     const tally=new Map();
     for(const u of db.prepare('SELECT run_id,agent_id,SUM(tokens_in) i,SUM(tokens_out) o FROM team_usage GROUP BY run_id,agent_id').all()){
@@ -95,9 +106,10 @@ export function createTeams(db,emit){
       const name=typeof input.name==='string'?input.name.trim():'';
       check(name&&name.length<=60,'模板名称限 1 到 60 字。');
       check(!db.prepare('SELECT 1 FROM team_templates WHERE name=? COLLATE NOCASE AND id<>?').get(name,id),'模板名称重复。',409);
+      const active=memberRows().filter(r=>r.enabled!==0);
       db.prepare(`INSERT INTO team_templates(id,name,config,revision,updated_at) VALUES(?,?,?,1,?)
         ON CONFLICT(id) DO UPDATE SET name=excluded.name, config=excluded.config,
-        revision=revision+1,updated_at=excluded.updated_at`).run(id,name,JSON.stringify(settings(input)),new Date().toISOString());
+        revision=revision+1,updated_at=excluded.updated_at`).run(id,name,JSON.stringify(settings(input,active)),new Date().toISOString());
     }
     emit({type:'team.updated',id});
     return view(actor);
@@ -106,33 +118,6 @@ export function createTeams(db,emit){
 }
 
 function validCount(n){return Number.isSafeInteger(n)&&n>=0&&n<=1e12;}
-
-// Parse only known machine events. Discard message contents, tool responses and oversized lines.
-export function cliMeter(agentId){
-  let pending='',discard=false,sessionId,usage;
-  function consume(line){
-    let e;
-    try{ e=JSON.parse(line); }catch{return;}
-    const dsh=agentId==='dsh';
-    if(dsh&&e?.type==='session'&&typeof e.sessionId==='string')sessionId=e.sessionId;
-    if(dsh?!(e?.type==='status'&&e.phase==='step_end'):agentId!=='codex'||e?.type!=='turn.completed')return;
-    const i=dsh?e.usage?.inputTokens:e.usage?.input_tokens;
-    const o=dsh?e.usage?.outputTokens:e.usage?.output_tokens;
-    if(!validCount(i)||!validCount(o))return;
-    usage={tokensIn:(usage?.tokensIn||0)+i,tokensOut:(usage?.tokensOut||0)+o};
-  }
-  function push(chunk){
-    const parts=chunk.split('\n');
-    for(let i=0;i<parts.length;i++){
-      if(!discard)pending+=parts[i];
-      if(pending.length>524288){discard=true;pending='';}
-      if(i===parts.length-1)break;
-      if(!discard)consume(pending);
-      pending='';discard=false;
-    }
-  }
-  return {push,finish(){push('\n');return {sessionId,usage};}};
-}
 
 export function saveUsage(db,job,agentId,model,usage){
   if(!job.step_id||!validCount(usage?.tokensIn)||!validCount(usage.tokensOut))return;

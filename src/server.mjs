@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createHub } from './app.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
 const dataDir = process.env.WHALE_DATA_DIR ? path.resolve(process.env.WHALE_DATA_DIR) : path.join(ROOT, 'data');
 const port = Number(process.env.WHALE_PORT || 8790);
 
@@ -18,7 +19,7 @@ try {
   } catch { /* the console link still works */ }
   console.log('');
   console.log('  ╭──────────────────────────────────────────────────────────────╮');
-  console.log('  │  鲸桥 WhaleBridge v1.6.0 · 本地多 Agent 协作工作台          │');
+  console.log(`  │  鲸桥 WhaleBridge v${VERSION} · 本地多 Agent 协作工作台          │`);
   console.log('  ╰──────────────────────────────────────────────────────────────╯');
   console.log(`  服务地址  ${info.url}`);
   console.log(`  健康检查  ${info.url}/api/health`);

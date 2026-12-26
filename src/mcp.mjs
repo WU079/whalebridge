@@ -4,8 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TOOL_DEFINITIONS, SERVER_INSTRUCTIONS } from './tool-definitions.mjs';
+import { getAdapter } from './adapters/index.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
 
 function parseArgs(argv) {
   const out = {};
@@ -31,13 +33,13 @@ function readJson(file) {
 const secrets = readJson(path.join(dataDir, 'secrets.json'));
 const token = args.token || process.env.WHALE_HUB_TOKEN || secrets?.agents?.[agent] || null;
 if (!token) {
-  process.stderr.write(`[whalebridge-mcp] 没找到 Agent「${agent}」的令牌。先启动一次鲸桥服务生成 data/secrets.json，并确认 --agent 是 dsh / codex / antigravity 之一。\n`);
+  process.stderr.write(`[whalebridge-mcp] 没找到 Agent「${agent}」的令牌。先启动一次鲸桥服务生成 data/secrets.json，并确认 --agent 用的是已添加的成员 id。\n`);
   process.exit(1);
 }
 
 let hubUrl = args.url || process.env.WHALE_HUB_URL || readJson(path.join(dataDir, 'server.json'))?.url || 'http://127.0.0.1:8790';
 hubUrl = hubUrl.replace(/\/+$/, '');
-const agentLabel = { dsh: 'DSH (DeepSeek Harness)', codex: 'Codex', antigravity: 'Antigravity' }[agent] || agent;
+const agentLabel = getAdapter(agent)?.mcpLabel || agent;
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
@@ -83,7 +85,7 @@ async function handleRequest(msg) {
         ok({
           protocolVersion: requested || '2025-06-18',
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'whalebridge', version: '1.6.0' },
+          serverInfo: { name: 'whalebridge', version: VERSION },
           instructions: SERVER_INSTRUCTIONS,
         });
         return;

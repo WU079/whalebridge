@@ -11,10 +11,11 @@ import { ensureSecrets, sha256Hex } from './secrets.mjs';
 import { createDomain, HubError } from './domain.mjs';
 import { TOOL_DEFINITIONS, SERVER_INSTRUCTIONS } from './tool-definitions.mjs';
 import { createWakeManager } from './wake.mjs';
+import { runtimeCatalog, probeRuntime } from './adapters/index.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
-const VERSION = '1.6.0';
+const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -277,8 +278,9 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
     }
 
     if (segs[1] === 'profiles' && segs.length === 3 && method === 'PATCH') {
-      const profile = ACTORS.find(a => a.id === segs[2] && a.kind !== 'system');
-      if (!profile) throw new HubError('成员不存在', 404, 'not_found');
+      const row = domain.actorRow(segs[2]);
+      if (!row || row.kind === 'system') throw new HubError('成员不存在', 404, 'not_found');
+      const profile = ACTORS.find(a => a.id === row.id) || row;
       const input = await readJsonBody(req);
       const { color, image } = input.reset === true ? { ...profile, image: '' } : input;
       const name = input.reset === true ? profile.name : String(typeof input.name === 'string' ? input.name : '').trim().normalize('NFKC');
@@ -291,12 +293,12 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
           (image && !/^data:image\/jpeg;base64,\/9j\/[a-zA-Z0-9+/]+=*$/.test(image)))) invalid('头像格式或大小无效');
       db.exec('BEGIN');
       try {
-        db.prepare('UPDATE agents SET name=?, color=?, glyph=? WHERE id=?').run(name, color, name === profile.name ? profile.glyph : [...name][0], profile.id);
+        db.prepare('UPDATE agents SET name=?, color=?, glyph=? WHERE id=?').run(name, color, name === profile.name ? profile.glyph : [...name][0], row.id);
         if (image === '') db.prepare('DELETE FROM avatars WHERE actor_id=?').run(profile.id);
-        else if (image) db.prepare('INSERT OR REPLACE INTO avatars VALUES (?,?)').run(profile.id, image);
+        else if (image) db.prepare('INSERT OR REPLACE INTO avatars VALUES (?,?)').run(row.id, image);
         db.exec('COMMIT');
       } catch (err) { db.exec('ROLLBACK'); throw err; }
-      domain.emit({ type: 'profile.updated', actorId: profile.id });
+      domain.emit({ type: 'profile.updated', actorId: row.id });
       sendJson(res, 200, { ok: true });
       return;
     }
@@ -319,6 +321,7 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
         wake: wake.getConfig(),
         wakeConversations: wake.listConversations(50),
         paths: { root: ROOT, mcpScript: path.join(ROOT, 'src', 'mcp.mjs'), dshBundle: path.join(ROOT, 'integrations', 'dsh-mcp'), dataDir: dataAbs },
+        runtimes: runtimeCatalog(),
       });
       return;
     }
@@ -471,9 +474,29 @@ export async function createHub({ dataDir = path.join(ROOT, 'data'), port = 8790
       }
     }
 
-    if (segs[1] === 'agents' && segs.length === 2 && method === 'GET') {
-      sendJson(res, 200, { agents: domain.listAgents() });
+    if (segs[1] === 'runtimes' && segs.length === 2 && method === 'GET') {
+      sendJson(res, 200, { runtimes: runtimeCatalog().map((r) => ({ ...r, probe: probeRuntime(r.id, { root: ROOT, dataDir: dataAbs }) })) });
       return;
+    }
+
+    if (segs[1] === 'agents') {
+      if (segs.length === 2 && method === 'GET') {
+        sendJson(res, 200, { agents: domain.listAgents() });
+        return;
+      }
+      if (segs.length === 2 && method === 'POST') {
+        const agent = domain.createAgent(human, await readJsonBody(req));
+        // Issue the new member's own MCP token (secrets.json only; DB keeps the hash).
+        Object.assign(secrets, ensureSecrets(dataAbs, db));
+        const token = secrets.agents?.[agent.id] || null;
+        sendJson(res, 201, { agent, token });
+        return;
+      }
+      if (segs.length === 3 && method === 'PATCH') {
+        const agent = domain.updateAgent(human, segs[2], await readJsonBody(req));
+        sendJson(res, 200, { agent });
+        return;
+      }
     }
 
     if (segs[1] === 'integrations' && segs.length === 3 && method === 'POST') {

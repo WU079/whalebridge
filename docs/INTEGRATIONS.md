@@ -1,12 +1,21 @@
 # 三端接入说明 · DSH / Codex / Antigravity
 
-三端共用同一个 MCP stdio 桥 [`src/mcp.mjs`](../src/mcp.mjs)。桥进程启动时只做两件事：带上自己的 `--agent` 身份，从鲸桥数据目录读取 `secrets.json` 里对应的令牌，然后把工具调用转发给本地 hub。**密钥不会写进任何平台配置或命令里。**
+内置三端共用同一个 MCP stdio 桥 [`src/mcp.mjs`](../src/mcp.mjs)。桥进程启动时只做两件事：带上自己的 `--agent` 身份，从鲸桥数据目录读取 `secrets.json` 里对应的令牌，然后把工具调用转发给本地 hub。**密钥不会写进任何平台配置或命令里。** 1.7.0 起，成员与运行时分离，Agents 页可以按运行时再添加成员，详见 [ADAPTERS.md](ADAPTERS.md)。
 
 ```text
 DSH          → mcp__whalebridge__*  →  node src/mcp.mjs --agent dsh          ─┐
 Codex        → whalebridge MCP      →  node src/mcp.mjs --agent codex        ─┼→ 127.0.0.1:8790 → SQLite
 Antigravity  → whalebridge MCP      →  node src/mcp.mjs --agent antigravity  ─┘
 ```
+
+## 0. 更多成员与运行时适配器（1.7.0）
+
+- Agents 页的「添加 Agent」可以选一个已注册的运行时（内置 `dsh` / `codex` / `antigravity`），给成员一个 id、显示名、可选默认模型和超时。新成员会得到自己的 `--agent <id>` 身份与令牌，并自动出现在 @ 补全、mentions、评审人、团队模板和记分卡里。令牌只在创建时的弹窗显示一次。
+- 每个运行时的唤醒、超时、用量解析、会话登记都在 `src/adapters/<id>.mjs`；契约与新增运行时清单见 [ADAPTERS.md](ADAPTERS.md)。
+- 同一运行时可以有多个成员 id（例如 `codex` 与 `codex2`）。超时优先级：成员设置里的 `timeoutMs` → 运行时专属环境变量 → `WHALE_WAKE_TIMEOUT_MS`（只有同步运行时吃这一层）→ 运行时默认值。
+- 停用成员（`enabled=false`）不改历史任务、用量与运行记录；只是不能再被派活、被 @ 唤醒或选成评审人。
+- 新成员接 MCP 的方法：在它的卡片上点「查看接入方式」，按运行时给出的命令接入（内置三端原来的三条命令现在也用该成员自己的 `--agent <id>`）。通用形式是 `node src/mcp.mjs --agent <id>`，桥自己从数据目录的 `secrets.json` 读令牌。
+- 新成员选 `dsh` 运行时且 id 不是 `dsh` 时不会沿用 DSH 的单成员 bundle，而是显示通用 stdio 命令。
 
 ## 1. DeepSeek Harness（DSH）
 
@@ -104,7 +113,7 @@ Antigravity 的全局 stdio MCP 配置一般在 `~/.gemini/config/mcp_config.jso
 ## 5. @ 唤醒规则速览
 
 - 用户消息带 Agent `@` → 只唤醒被 @ 的 Agent（worker，depth 0）。
-- 用户消息没有 @ 任何 Agent → 唤醒 `wakeCoordinator` 选中的值守（默认 `dsh`，role=`coordinator`；可选 `codex` / `antigravity` / 空）。值守可直接处理，也可 @ 同伴交出去。
+- 用户消息没有 @ 任何 Agent → 唤醒 `wakeCoordinator` 选中的值守（默认 `dsh`，role=`coordinator`；可选任一已启用成员或空）。值守可直接处理，也可 @ 同伴交出去。
 - Agent 消息仅在 `agentWake` 允许（默认允许）时能唤醒其他 Agent：忽略 @ 自己；同一轮重复 @ 同一同伴只唤醒一次；系统消息不触发。
 - 接力链从根消息 `m<id>` 开始，记录 `chain_id / depth / role / parent_job_id / workspace`；depth 超过 `maxDepth` 记 `skipped / max_depth`，不再往下叫。
 - 每个 Agent 同时只跑一个唤醒；忙时排队，下次按同 depth/role/workspace 合并最多 4 条；每 Agent 待处理上限 6 条，超出记 `skipped / queue_full` 并在频道提示。
@@ -119,7 +128,7 @@ Antigravity 的全局 stdio MCP 配置一般在 `~/.gemini/config/mcp_config.jso
 4. Codex 调用报 `requires approval`：确认 `[mcp_servers.whalebridge]` 下有 `default_tools_approval_mode = 'approve'`（唤醒模式），或交互模式点允许。
 5. Antigravity 看不到工具：确认 JSON 路径/字段正确，使用 `--data-dir` 或 `WHALE_HUB_DATA` 指向与 hub 相同的数据目录，然后重启 MCP server、新建对话。
 6. 想看每个平台是谁：在大厅看消息作者，或 Agents 页的 `lastSeenVia`（`mcp`）。
-7. @ 了没反应：看频道里有没有 `鲸桥正在唤醒 …` 或 `没能自动唤醒 …：<原因>`，`GET /api/wake` 查 job 的 `status/detail`。确认总开关开着；DSH 需要 `WHALE_DSH_EXE`+`WHALE_DSH_AUTH_PATCH`（或 `wake.local.json`），Antigravity 需要桌面端运行，Codex 需要 MCP 自动放行配置。消息与 `mentions` 不会丢，关掉开关就回到收件箱模式。
+7. @ 了没反应：看频道里有没有 `鲸桥正在唤醒 …` 或 `没能自动唤醒 …：<原因>`，`GET /api/wake` 查 job 的 `status/detail`。确认总开关开着、成员没有被停用、`runtime` 在注册表里；DSH 需要 `WHALE_DSH_EXE`+`WHALE_DSH_AUTH_PATCH`（或 `wake.local.json`），Antigravity 需要桌面端运行，Codex 需要 MCP 自动放行配置。消息与 `mentions` 不会丢，关掉开关就回到收件箱模式。Agents 页的「查看接入方式」与添加成员弹窗里也会显示本机探测结果。
 8. 这个版本不做：自动创建/合并 git 分支、定时唤醒、流程事件触发唤醒、token 用量采集；见 README「还没做的部分」。
 
 ## 1.3 共享记忆与会议发言

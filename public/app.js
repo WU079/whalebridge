@@ -21,7 +21,6 @@ const PROJECT_COLORS = ['#59d6e6', '#78a9ff', '#be9bff', '#63dfa7', '#ffbd73', '
 const TOKEN_KEY = 'whalebridge_key';
 const LANG_KEY = 'whalebridge_lang';
 const THEME_KEY = 'whalebridge_theme';
-const AGENT_ORDER = ['dsh', 'codex', 'antigravity'];
 
 const state = {
   token: null,
@@ -36,6 +35,7 @@ const state = {
   agents: [],
   projects: [],
   workflows: [],
+  runtimes: [],
   toolCount: 0,
   paths: null,
   counts: null,
@@ -92,15 +92,19 @@ function actorById(id) {
   return localizedActor({ id, name: id, handle: '@' + id, kind: 'agent', color: '#8fa8c2', glyph: String(id).slice(0, 1).toUpperCase() });
 }
 
+function runtimeById(id) { return (state.runtimes || []).find((r) => r.id === (id || '')) || null; }
+function agentRuntimeId(a) { return a?.runtime || a?.id || ''; }
+
 function sortAgents(list) {
+  const order = (state.runtimes || []).map((r) => r.id);
   return [...list].sort((a, b) => {
-    const ia = AGENT_ORDER.indexOf(a.id); const ib = AGENT_ORDER.indexOf(b.id);
+    const ia = order.indexOf(agentRuntimeId(a)); const ib = order.indexOf(agentRuntimeId(b));
     return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || String(a.name).localeCompare(String(b.name));
   });
 }
 
-function agentList() {
-  return sortAgents(state.actors.filter((a) => a.kind === 'agent')).map(localizedActor);
+function agentList({ includeDisabled = false } = {}) {
+  return sortAgents(state.actors.filter((a) => a.kind === 'agent' && (includeDisabled || a.enabled !== false))).map(localizedActor);
 }
 
 function actorHandles() {
@@ -683,6 +687,7 @@ async function loadBootstrap() {
   state.agents = data.agents;
   state.projects = data.projects;
   state.workflows = data.workflows;
+  state.runtimes = data.runtimes || [];
   state.toolCount = data.toolCount;
   state.paths = data.paths;
   state.counts = data.counts || state.counts;
@@ -1378,7 +1383,7 @@ function wakeSettingsHTML(agents) {
   const agentWakeOn = state.wake?.agentWake !== false;
   const maxDepth = state.wake?.maxDepth ?? 3;
   const coordChoices = [
-    ...sortAgents(agents.filter((a) => a.kind === 'agent')).map((a) => ({ value: a.id, label: a.name })),
+    ...sortAgents(agents.filter((a) => a.kind === 'agent' && a.enabled !== false)).map((a) => ({ value: a.id, label: a.name })),
     { value: '', label: t('wake.offOption') },
   ];
   const coordButtons = coordChoices.map((c) => `<button type="button" class="seg-btn ${coord === c.value ? 'active' : ''}" data-action="set-wake-config" data-key="coordinator" data-value="${escapeHtml(c.value)}" aria-pressed="${coord === c.value}">${escapeHtml(c.label)}</button>`).join('');
@@ -1404,11 +1409,14 @@ function agentsHTML(monitor,teamData) {
     const a = localizedActor(raw);
     const caps = (a.capabilities || []).map((c) => chip(c)).join('');
     const ic = a.integration?.configured;
-    return `<article class="card agent-card" style="--agent-color:${escapeHtml(a.color)}"><div class="agent-card-top">${avatar(a, 'xl', { dot: true })}<div><div class="agent-card-name">${escapeHtml(a.name)}${a.online ? `<span class="pill st-in_progress" style="height:20px;font-size:10px"><i></i>${escapeHtml(t('agents.online'))}</span>` : ''}</div><div class="agent-card-handle">${jobLabel(a)} · ${escapeHtml(a.handle)}</div><div class="agent-card-role">${escapeHtml(a.role)}</div></div></div><p class="agent-card-desc">${escapeHtml(a.description)}</p><div class="agent-cap-row">${caps}</div><div class="agent-foot"><div class="agent-foot-row"><span>${escapeHtml(t('agents.stats.tasks'))} <b style="color:var(--text)">${a.stats?.tasks ?? 0}</b></span><span>${escapeHtml(t('agents.stats.messages'))} <b style="color:var(--text)">${a.stats?.messages ?? 0}</b></span></div><div class="agent-foot-row"><span>${escapeHtml(a.lastSeenAt ? t('agents.lastSeen', { time: timeAgo(a.lastSeenAt) }) : t('agents.neverSeen'))}</span><span class="integ-badge ${ic ? 'ok' : 'wait'}">${icon(ic ? 'check' : 'clock', 11)}${escapeHtml(t(ic ? 'agents.integration.configured' : 'agents.integration.waiting'))}</span></div><div class="agent-foot-row"><span>${ic && a.integration?.method ? escapeHtml(a.integration.method) : '—'}</span><button type="button" class="agent-link-btn" data-action="agent-setup" data-agent-id="${escapeHtml(a.id)}">${escapeHtml(t('agents.setupBtn'))} ${icon('arrowRight', 13)}</button></div></div></article>`;
+    const rt = runtimeById(a.runtime || a.id);
+    const disabled = a.enabled === false;
+    return `<article class="card agent-card" style="--agent-color:${escapeHtml(a.color)}${disabled ? ';opacity:.62' : ''}"><div class="agent-card-top">${avatar(a, 'xl', { dot: true })}<div><div class="agent-card-name">${escapeHtml(a.name)}${disabled ? `<span class="pill" style="height:20px;font-size:10px">${escapeHtml(t('agents.disabled'))}</span>` : ''}${a.online ? `<span class="pill st-in_progress" style="height:20px;font-size:10px"><i></i>${escapeHtml(t('agents.online'))}</span>` : ''}</div><div class="agent-card-handle">${jobLabel(a)} · ${escapeHtml(a.handle)} · ${escapeHtml(rt?.short || rt?.name || a.runtime || a.id)}</div><div class="agent-card-role">${escapeHtml(a.role)}</div></div></div><p class="agent-card-desc">${escapeHtml(a.description)}</p><div class="agent-cap-row">${caps}</div><div class="agent-foot"><div class="agent-foot-row"><span>${escapeHtml(t('agents.stats.tasks'))} <b style="color:var(--text)">${a.stats?.tasks ?? 0}</b></span><span>${escapeHtml(t('agents.stats.messages'))} <b style="color:var(--text)">${a.stats?.messages ?? 0}</b></span></div><div class="agent-foot-row"><span>${escapeHtml(a.lastSeenAt ? t('agents.lastSeen', { time: timeAgo(a.lastSeenAt) }) : t('agents.neverSeen'))}</span><span class="integ-badge ${ic ? 'ok' : 'wait'}">${icon(ic ? 'check' : 'clock', 11)}${escapeHtml(t(ic ? 'agents.integration.configured' : 'agents.integration.waiting'))}</span></div><div class="agent-foot-row"><span>${ic && a.integration?.method ? escapeHtml(a.integration.method) : '—'}</span><span style="display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="agent-link-btn" data-action="agent-edit" data-agent-id="${escapeHtml(a.id)}">${escapeHtml(t('agents.edit'))}</button><button type="button" class="agent-link-btn" data-action="agent-toggle" data-agent-id="${escapeHtml(a.id)}" data-enabled="${disabled ? '1' : '0'}">${escapeHtml(t(disabled ? 'agents.enable' : 'agents.disable'))}</button><button type="button" class="agent-link-btn" data-action="agent-setup" data-agent-id="${escapeHtml(a.id)}">${escapeHtml(t('agents.setupBtn'))} ${icon('arrowRight', 13)}</button></span></div></div></article>`;
   }).join('');
   const rules = [1, 2, 3, 4].map((n) => `<div class="rule-row"><span class="rule-num">${n}</span><div class="rule-text">${t('agents.rules.' + n)}</div></div>`).join('');
   const tools = (state.tools || []).map((tool) => `<span class="tool-chip" title="${escapeHtml(tool.description || '')}">${escapeHtml(tool.name)}</span>`).join('');
-  return `<section class="agents-hero"><div class="agents-hero-copy"><h2>${escapeHtml(t('agents.heroTitle'))}</h2><p>${escapeHtml(t('agents.heroDesc'))}</p></div><div class="agents-hero-stats"><div class="hero-stat"><b>${connected}<span style="font-size:13px;opacity:.65"> / ${agents.length}</span></b><span>${escapeHtml(t('agents.stat.connected'))}</span></div><div class="hero-stat"><b>${state.tools.length || state.toolCount}</b><span>${escapeHtml(t('agents.stat.tools'))}</span></div><div class="hero-stat"><b>2</b><span>${escapeHtml(t('agents.stat.gates'))}</span></div></div></section>${commandCenter(monitor)}${teams.panel(teamData)}<div class="agents-grid">${cards}</div><div class="guide-grid"><section class="card card-pad"><div class="section-head"><h2 class="section-title">${icon('shield', 17)}${escapeHtml(t('agents.rulesTitle'))}</h2></div><div class="rules-list">${rules}</div>${wakeSettingsHTML(agents)}</section><section class="card card-pad"><div class="section-head"><h2 class="section-title">${icon('terminal', 17)}${escapeHtml(t('agents.toolsTitle'))}</h2><span class="section-note">${escapeHtml(t('agents.toolsNote', { n: state.tools.length || state.toolCount }))}</span></div><div class="tools-cloud">${tools}</div></section></div>`;
+  const addBar = `<div class="section-head" style="margin:4px 0 10px"><h2 class="section-title">${icon('users', 17)}${escapeHtml(t('agents.listTitle'))}<span class="count">${agents.length}</span></h2><button type="button" class="btn btn-soft btn-sm" data-action="agent-new">${icon('plus', 14)}${escapeHtml(t('agents.add'))}</button></div>`;
+  return `<section class="agents-hero"><div class="agents-hero-copy"><h2>${escapeHtml(t('agents.heroTitle'))}</h2><p>${escapeHtml(t('agents.heroDesc'))}</p></div><div class="agents-hero-stats"><div class="hero-stat"><b>${connected}<span style="font-size:13px;opacity:.65"> / ${agents.length}</span></b><span>${escapeHtml(t('agents.stat.connected'))}</span></div><div class="hero-stat"><b>${state.tools.length || state.toolCount}</b><span>${escapeHtml(t('agents.stat.tools'))}</span></div><div class="hero-stat"><b>2</b><span>${escapeHtml(t('agents.stat.gates'))}</span></div></div></section>${commandCenter(monitor)}${teams.panel(teamData)}${addBar}<div class="agents-grid">${cards}</div><div class="guide-grid"><section class="card card-pad"><div class="section-head"><h2 class="section-title">${icon('shield', 17)}${escapeHtml(t('agents.rulesTitle'))}</h2></div><div class="rules-list">${rules}</div>${wakeSettingsHTML(agents)}</section><section class="card card-pad"><div class="section-head"><h2 class="section-title">${icon('terminal', 17)}${escapeHtml(t('agents.toolsTitle'))}</h2><span class="section-note">${escapeHtml(t('agents.toolsNote', { n: state.tools.length || state.toolCount }))}</span></div><div class="tools-cloud">${tools}</div></section></div>`;
 }
 
 /* ---------- task action modals ---------- */
@@ -1618,19 +1626,20 @@ async function openSetupModal(agentId) {
   const root = state.paths?.root || '';
   const mcpScript = state.paths?.mcpScript || `${root}\\src\\mcp.mjs`;
   const dshBundle = state.paths?.dshBundle || `${root}\\integrations\\dsh-mcp`;
-  const codexCmd = `codex mcp add whalebridge -- node "${mcpScript}" --agent codex`;
-  const agJson = JSON.stringify({ mcpServers: { whalebridge: { command: 'node', args: [mcpScript, '--agent', 'antigravity'] } } }, null, 2);
+  const runtimeId = agent.runtime || agent.id;
+  const codexCmd = `codex mcp add whalebridge -- node "${mcpScript}" --agent ${agent.id}`;
+  const agJson = JSON.stringify({ mcpServers: { whalebridge: { command: 'node', args: [mcpScript, '--agent', agent.id] } } }, null, 2);
   const prompt = t('setup.agentPrompt');
   const block = (headingKey, parts) => `<div class="setup-step"><h4>${escapeHtml(t(headingKey))}</h4>${parts.join('')}</div>`;
   let content = '';
-  if (agent.id === 'dsh') {
+  if (runtimeId === 'dsh' && agent.id === 'dsh') {
     content = block('setup.dsh.heading', [`<p>${escapeHtml(t('setup.dsh.p1'))}</p><p>${escapeHtml(t('setup.dsh.p2'))}</p><div class="eyebrow" style="margin-bottom:5px">${escapeHtml(t('setup.dsh.pathLabel'))}</div><pre class="setup-pre">${escapeHtml(dshBundle)}</pre>`]);
-  } else if (agent.id === 'codex') {
+  } else if (runtimeId === 'codex') {
     content = block('setup.codex.heading', [`<p>${escapeHtml(t('setup.codex.p1'))}</p><pre class="setup-pre">${escapeHtml(codexCmd)}</pre><p style="margin-top:9px">${escapeHtml(t('setup.codex.p2'))}</p>`]);
-  } else if (agent.id === 'antigravity') {
+  } else if (runtimeId === 'antigravity') {
     content = block('setup.antigravity.heading', [`<p>${escapeHtml(t('setup.antigravity.p1'))}</p><pre class="setup-pre">${escapeHtml(agJson)}</pre><p style="margin-top:9px">${escapeHtml(t('setup.antigravity.p2'))}</p><p>${escapeHtml(t('setup.antigravity.p3'))}</p>`]);
   } else {
-    content = block('setup.codex.heading', [`<p>${escapeHtml(t('setup.codex.p1'))}</p><pre class="setup-pre">${escapeHtml(`node "${mcpScript}" --agent ${agent.id}`)}</pre>`]);
+    content = block('setup.stdio.heading', [`<p>${escapeHtml(t('setup.stdio.p1', { name: agent.name }))}</p><pre class="setup-pre">${escapeHtml(`node "${mcpScript}" --agent ${agent.id}`)}</pre><p style="margin-top:9px">${escapeHtml(t('setup.stdio.p2', { name: agent.name }))}</p>`]);
   }
   const promptBlock = `<div class="setup-step"><h4>${state.lang === 'zh' ? '推荐对 Agent 说' : 'Suggested prompt'}</h4><pre class="setup-pre">${escapeHtml(prompt)}</pre></div>`;
   const ic = agent.integration?.configured;
@@ -1638,6 +1647,84 @@ async function openSetupModal(agentId) {
   const body = `<div class="form-error" role="alert"></div><p style="font-size:11.5px;color:var(--text-2);line-height:1.75;margin:0 0 14px">${escapeHtml(t('setup.sub'))}</p>${content}${promptBlock}${statusBlock}<p style="font-size:11px;color:var(--text-3);line-height:1.7;margin:12px 0 0">${icon('shield', 12)} ${escapeHtml(t('setup.note'))}</p>`;
   const footer = `<button type="button" class="btn btn-primary" data-action="close-modal">${escapeHtml(t('setup.close'))}</button>`;
   openModal({ title: t('setup.title', { name: agent.name }), width: '640px', body, footer });
+}
+
+/* ---------- agent add / edit / token ---------- */
+
+function openAgentTokenModal(agent, token) {
+  const body = `<p style="font-size:12px;color:var(--text-2);line-height:1.7;margin:0 0 10px">${escapeHtml(t('agents.tokenOnce', { id: agent.id }))}</p><pre class="setup-pre" id="agent-token-text">${escapeHtml(token)}</pre>`;
+  const footer = `<button type="button" class="btn btn-ghost" data-action="agent-token-copy">${escapeHtml(t('agents.tokenCopy'))}</button><button type="button" class="btn btn-primary" data-action="close-modal">${escapeHtml(t('setup.close'))}</button>`;
+  openModal({ title: t('agents.tokenTitle', { name: agent.name }), width: '620px', body, footer });
+}
+
+async function openAgentModal(agentId = null) {
+  const existing = agentId ? state.agents.find((a) => a.id === agentId) : null;
+  if (agentId && !existing) return;
+  let runtimes;
+  try { runtimes = (await api('/api/runtimes')).runtimes; }
+  catch (err) { toast(t('toast.actionFailed', { msg: err.message }), 'error'); return; }
+  if (!runtimes.length) return;
+  const runtimeId = existing ? (existing.runtime || existing.id) : runtimes[0].id;
+  const rt = existing ? (runtimes.find((r) => r.id === runtimeId) || null) : runtimes[0];
+  const existingIds = new Set(state.agents.map((x) => x.id));
+  const defaultIdFor = (runtimeKey) => existingIds.has(runtimeKey) ? runtimeKey + '-2' : runtimeKey;
+  const defaultNameFor = (runtimeOption) => {
+    const baseName = String(runtimeOption?.short || runtimeOption?.name || runtimeId).replace(/[^\p{L}\p{N}_-]/gu, '').slice(0, 18) || runtimeId;
+    let candidate = baseName;
+    for (let n = 2; state.agents.some((x) => x.name.toLowerCase() === candidate.toLowerCase()) && n < 30; n++) candidate = `${baseName}-${n}`;
+    return candidate;
+  };
+  const defaultId = existing ? existing.id : defaultIdFor(runtimeId);
+  const defaultName = existing ? existing.name : defaultNameFor(rt);
+  const runtimeOptions = runtimes.map((r) => `<option value="${escapeHtml(r.id)}" ${r.id === runtimeId ? 'selected' : ''}>${escapeHtml(r.name)} · ${escapeHtml(r.id)}</option>`).join('');
+  const detailFor = (id) => { const r = runtimes.find((x) => x.id === id); return r?.probe ? `${t('agents.probeLabel')}: ${r.probe.detail || '—'}` : ''; };
+  const model = existing?.settings?.model || '';
+  const timeoutSec = existing?.settings?.timeoutMs ? Math.round(existing.settings.timeoutMs / 1000) : '';
+  const body = `<div class="form-error" role="alert"></div>
+    <div class="field"><label for="agent-runtime">${escapeHtml(t('agents.runtime'))}</label><select class="select" id="agent-runtime" ${existing ? 'disabled' : ''}>${runtimeOptions}</select><p id="agent-runtime-detail" style="margin:7px 0 0;font-size:11.5px;color:var(--text-2)">${escapeHtml(detailFor(runtimeId))}</p><p style="margin:5px 0 0;font-size:11px;color:var(--text-3);line-height:1.6">${escapeHtml(t('agents.runtimeHint'))}</p></div>
+    <div class="form-row"><div class="field"><label for="agent-id">${escapeHtml(t('agents.id'))}</label><input class="input" id="agent-id" maxlength="24" value="${escapeHtml(defaultId)}" ${existing ? 'disabled' : ''} autocomplete="off"><p style="margin:5px 0 0;font-size:11px;color:var(--text-3)">${escapeHtml(t('agents.idHint'))}</p></div><div class="field"><label for="agent-name">${escapeHtml(t('agents.name'))}</label><input class="input" id="agent-name" maxlength="20" value="${escapeHtml(defaultName)}" autocomplete="off"></div></div>
+    <div class="form-row"><div class="field"><label for="agent-model">${escapeHtml(t('agents.model'))}</label><input class="input" id="agent-model" maxlength="120" value="${escapeHtml(model)}" placeholder="${escapeHtml(t('agents.modelHint'))}" autocomplete="off" spellcheck="false"></div><div class="field"><label for="agent-timeout">${escapeHtml(t('agents.timeout'))}</label><input class="input" id="agent-timeout" type="number" min="1" step="1" value="${escapeHtml(String(timeoutSec))}" placeholder="${escapeHtml(t('agents.timeoutHint'))}"></div></div>`;
+  const footer = `<button type="button" class="btn btn-ghost" data-action="close-modal">${escapeHtml(t('common.cancel'))}</button><button type="submit" class="btn btn-primary">${existing ? icon('check', 15) : icon('plus', 15)}${escapeHtml(t(existing ? 'taskModal.save' : 'agents.add'))}</button>`;
+  const modal = openModal({ title: t('agents.add'), width: '620px', body, footer });
+  const form = modal.querySelector('#modal-form');
+  const rtSel = form.querySelector('#agent-runtime');
+  const detail = form.querySelector('#agent-runtime-detail');
+  let previousRuntime = runtimeId;
+  rtSel.addEventListener('change', () => {
+    detail.textContent = detailFor(rtSel.value);
+    if (existing) return;
+    const idEl = form.querySelector('#agent-id'); const nameEl = form.querySelector('#agent-name');
+    const prevRt = runtimes.find((r) => r.id === previousRuntime) || null;
+    const nextRt = runtimes.find((r) => r.id === rtSel.value) || null;
+    if (idEl.value === defaultIdFor(previousRuntime)) idEl.value = defaultIdFor(rtSel.value);
+    if (nameEl.value === defaultNameFor(prevRt)) nameEl.value = defaultNameFor(nextRt);
+    previousRuntime = rtSel.value;
+  });
+  wireModalForm(form, async () => {
+    const name = form.querySelector('#agent-name').value.trim();
+    if (!name) throw new Error(ui('请填写显示名', 'Enter a display name'));
+    const model = form.querySelector('#agent-model').value.trim();
+    const timeoutRaw = form.querySelector('#agent-timeout').value.trim();
+    let timeoutMs;
+    if (timeoutRaw !== '') { const n = Number(timeoutRaw); if (!Number.isFinite(n) || n <= 0) throw new Error(ui('超时需为正数秒', 'Timeout must be positive seconds')); timeoutMs = Math.round(n * 1000); }
+    if (existing) {
+      const payload = { name, model, timeoutMs: timeoutMs ?? null };
+      await api(`/api/agents/${encodeURIComponent(existing.id)}`, { method: 'PATCH', body: payload });
+      closeModal();
+      await refreshAll();
+      toast(t('agents.saved'), 'success');
+    } else {
+      const runtime = rtSel.value;
+      const id = form.querySelector('#agent-id').value.trim();
+      const payload = { runtime, id, name, model };
+      if (timeoutMs !== undefined) payload.timeoutMs = timeoutMs;
+      const res = await api('/api/agents', { method: 'POST', body: payload });
+      closeModal();
+      await refreshAll();
+      toast(t('agents.added', { name: res.agent.name }), 'success');
+      if (res.token) openAgentTokenModal(res.agent, res.token);
+    }
+  });
 }
 
 /* ---------- login / fatal ---------- */
@@ -1884,6 +1971,23 @@ async function handleDocumentClick(e) {
       case 'open-run': await openRun(el.dataset.runId); break;
       case 'run-filter': state.runsFilter = el.dataset.filter || 'all'; await renderView({ silent: true, keepScroll: true }); break;
       case 'agent-setup': await openSetupModal(el.dataset.agentId); break;
+      case 'agent-new': await openAgentModal(); break;
+      case 'agent-edit': await openAgentModal(el.dataset.agentId); break;
+      case 'agent-toggle': {
+        const agentId = el.dataset.agentId;
+        const enable = el.dataset.enabled === '1';
+        const who = actorById(agentId)?.name || agentId;
+        if (!enable && !confirm(t('agents.confirmDisable', { name: who }))) break;
+        await api(`/api/agents/${encodeURIComponent(agentId)}`, { method: 'PATCH', body: { enabled: enable } });
+        await refreshAll();
+        toast(t(enable ? 'agents.enabledToast' : 'agents.disabledToast', { name: who }), 'success');
+        break;
+      }
+      case 'agent-token-copy': {
+        const text = document.getElementById('agent-token-text')?.textContent || '';
+        if (text && await copyText(text)) toast(t('agents.tokenCopied'), 'success');
+        break;
+      }
       case 'toggle-wake': {
         const next = !(state.wake?.enabled !== false);
         const res = await api('/api/wake/config', { method: 'PATCH', body: { enabled: next } });

@@ -3,13 +3,13 @@ const S = (properties = {}, required = []) => ({ type: 'object', properties, req
 const str = (description, extra = {}) => ({ type: 'string', description, ...extra });
 
 export const SERVER_INSTRUCTIONS = [
-  '你是鲸桥（WhaleBridge）里的协作成员——一个把人类用户和 DeepSeek Harness（DSH）、Codex、Antigravity 放在同一张任务板与同一条消息流里的本地平台。',
+  '你是鲸桥（WhaleBridge）里的协作成员——一个把用户和多个编程 Agent（DSH、Codex、Antigravity、OpenCode 等）放在同一张任务板与同一条消息流里的本地平台。',
   '协作规则：',
   '1. 每次上线先调用 get_inbox，看有没有派给你的任务、等你评审的任务、以及 @ 你的消息。',
   '2. 派活、最终验收、撤回只能由用户做。Agent 不能自己把任务改成进行中/已完成，也不要用别的工具绕过门禁。',
   '3. 收到派活后，用 get_task 读清描述与验收标准；实施中用 report_progress 留下真实进度；做完后调用 submit_for_review，写清 summary（做了什么、怎么验证）和交接信息。',
   '4. 被指定为评审人时，用 get_task 看上下文，用 submit_review 给出 verdict=pass 或 changes 和具体理由。评审通过后还需要用户验收，任务才算完成。',
-  '5. 需要交流时用 post_message（channel 可以是 lobby、project:<projectId> 或 task:<taskId>）或 comment_on_task。提到其他成员可以写 @DSH / @Codex / @Antigravity / @用户，或传 mentions: ["codex"]。',
+  '5. 需要交流时用 post_message（channel 可以是 lobby、project:<projectId> 或 task:<taskId>）或 comment_on_task。提到其他成员可以写对方的 @handle（例如 @DSH），或在 mentions 里传成员 id；实际成员以鲸桥 Agents 页或 whoami 为准。',
   '编辑前用 file_claims 的 claim 登记相对路径和 taskId 或 projectId，冲突时不要写入，先协调。30 分钟到期，长任务请续期，结束用 release 释放。',
   '6. 只报告你真正做过和验证过的事。不确定、做不到、需要用户拍板的地方，明确说出来。',
 ].join('\n');
@@ -83,13 +83,13 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'post_message',
-    description: '以你自己的身份在频道里发言。提到别的成员请写 @DSH / @Codex / @Antigravity / @用户，或在 mentions 里传成员 id（dsh/codex/antigravity/human），被提到的人会在收件箱看到。',
+    description: '以你自己的身份在频道里发言。提到别的成员可写对方的 @handle，或在 mentions 里传成员 id（human 表示用户；Agent 成员见 Agents 页），被提到的人会在收件箱看到。',
     inputSchema: S({
       channel,
       body: str('消息正文，支持简单 Markdown。'),
       attachments: { type:'array', maxItems:5, items:S({name:str('文件名'),data:str('Base64 编码，附件合计上限 10 MiB')},['name','data']) },
       replyTo: { type: 'integer', minimum: 1, description: '可选，同一频道里要引用的消息 id；引用本身不会触发提及。' },
-      mentions: { type: 'array', items: { type: 'string', enum: ['dsh', 'codex', 'antigravity', 'human'] }, description: '要额外提醒的成员 id 列表（正文里的 @ 也会自动识别）。' },
+      mentions: { type: 'array', items: { type: 'string' }, description: '要额外提醒的成员 id 列表（正文里的 @ 也会自动识别）；可用 id 以鲸桥 Agents 页为准。' },
     }, ['channel', 'body']),
   },
   {
@@ -128,7 +128,7 @@ export const TOOL_DEFINITIONS = [
       nextSteps:str('建议接手人执行的下一步，限 2000 字'),
       summary: str('交付摘要：做了什么、怎么验证的、还有什么没解决。'),
       handoff: str('交接说明：改动文件、分支/产物位置、复现方法、注意事项。'),
-      reviewer: { type: 'string', description: '可选：评审人 id（dsh/codex/antigravity）。工作流需要评审且任务尚未指定评审人时必须给。' },
+      reviewer: { type: 'string', description: '可选：评审人 id（必须是鲸桥里已启用的 Agent 成员）。工作流需要评审且任务尚未指定评审人时必须给。' },
     }, ['taskId', 'summary']),
   },
   {
