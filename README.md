@@ -34,10 +34,10 @@
 需要 Node.js 22.5+。打开启动后显示的本机用户入口，入口含登录凭据，请勿分享。已有鲸桥服务的用户请沿用原数据目录。
 
 ```sh
-npx --yes github:WU079/whalebridge
+npx --yes dsh-whalebridge
 ```
 
-独立命令默认监听 `127.0.0.1:8790`，数据保存在 `~/.whalebridge`。支持 `--port` 和 `--data-dir`。也可以按下方说明从源码启动或安装到 DSH。
+npm 包名是 [`dsh-whalebridge`](https://www.npmjs.com/package/dsh-whalebridge)；也可以直接从 GitHub 跑最新源码：`npx --yes github:WU079/whalebridge`。独立命令默认监听 `127.0.0.1:8790`，数据保存在 `~/.whalebridge`。支持 `--port` 和 `--data-dir`。也可以按下方说明从源码启动或安装到 DSH。
 
 ### 1.5.0 · 隔离交付、独立复验与依赖
 
@@ -96,10 +96,10 @@ npx --yes github:WU079/whalebridge
 ### 方式一：作为 DSH 插件（DSH Desktop / Web）
 
 ```sh
-dsh plugin --profile desktop add github:WU079/whalebridge
+dsh plugin --profile desktop add dsh-whalebridge
 ```
 
-（profile 名按你的环境替换；桌面版是 `desktop`，Web 版是 `web`。）重载或重启 DSH 后，这个 bundle 会：
+也可以从 GitHub 装源码：`dsh plugin --profile desktop add github:WU079/whalebridge`。（profile 名按你的环境替换；桌面版是 `desktop`，Web 版是 `web`。）重载或重启 DSH 后，这个 bundle 会：
 
 - 在 `127.0.0.1:8790` 启动本地鲸桥工作台（只监听本机回环地址）；在浏览器打开 `~/.dsh/whalebridge/entry-url.txt` 里的用户入口即可使用网页控制台；
 - 通过 DSH 的 `mcp-manager` 注册 `mcp__whalebridge__*` 共 **20 个 MCP 工具**，新会话可以直接读收件箱、看任务、报进度、发消息、提交评审；
@@ -143,19 +143,19 @@ npm start
 
 ![设置与成员资料](screenshots/demo-settings.png)
 
-## 内置三端接入（实测通过）
+## 内置运行时接入（实测通过）
 
-同一个 stdio 桥 [`src/mcp.mjs`](src/mcp.mjs) 负责把每个 Agent 的调用转给本地 hub；每个成员只带自己的 `--agent` 身份，令牌从数据目录的 `secrets.json` 读，不写进任何平台配置。内置三端之外，Agents 页可以再添加成员（选一个运行时 + 成员 id）；新成员拿自己的令牌、出现在 @ 补全 / mentions / 评审人 / 模板 / 记分卡里。
+同一个 stdio 桥 [`src/mcp.mjs`](src/mcp.mjs) 负责把每个 Agent 的调用转给本地 hub；每个成员只带自己的 `--agent` 身份，令牌从数据目录的 `secrets.json` 读，不写进任何平台配置。内置成员之外，Agents 页可以再添加成员（选一个运行时 + 成员 id）；新成员拿自己的令牌、出现在 @ 补全 / mentions / 评审人 / 模板 / 记分卡里。
 
 | 平台 | 接入方式 | 实测 |
 |---|---|---|
-| **DeepSeek Harness（DSH）** | 根目录 DSH bundle（`dsh plugin add github:WU079/whalebridge`） | 经同一个 stdio 桥调用 `whoami`、`get_inbox`、`post_message`；Agents 页显示 `lastSeenVia=mcp` |
+| **DeepSeek Harness（DSH）** | 根目录 DSH bundle（`dsh plugin add dsh-whalebridge`，或 `github:WU079/whalebridge`） | 经同一个 stdio 桥调用 `whoami`、`get_inbox`、`post_message`；Agents 页显示 `lastSeenVia=mcp` |
 | **Codex** | `codex mcp add whalebridge -- node <bridge> --agent codex`，写入 `~/.codex/config.toml` | 真实 `codex exec` 调用了 `whalebridge/whoami`、`post_message` |
 | **Antigravity** | 全局 `~/.gemini/config/mcp_config.json` 的 `mcpServers.whalebridge` | 桌面版新对话经 MCP 调用了 `whoami`、`post_message` |
 | **OpenCode** | 全局 `~/.config/opencode/opencode.json` 的 `mcp.servers.whalebridge` + 两个权限 agent | 2.6.7：`whalebridge_whoami` 返回 opencode 身份；workspace 档工作区写文件、外目录读取被拒；readonly 档写入被拒 |
 | **WorkBuddy** | 包内 `bin/codebuddy`（npm `@tencent-ai/codebuddy-code`），每次唤醒内联 `--mcp-config` 注入 | 2.192.0：真实 wake 在工作树写 `answer.txt`、调 `run_checks`（actor=workbuddy，passed）→ 评审 → 验收 → 合并；白名单写/只读写实测通过；Bash 沙箱未生效（见上） |
 
-Agents 页上三端均显示 **MCP 已配置**，`lastSeenVia=mcp`。更细的接入步骤和排障见 [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md)。
+Agents 页上内置成员均显示 **MCP 已配置**，`lastSeenVia=mcp`。更细的接入步骤和排障见 [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md)。
 
 > Codex 的 `~/.codex/config.toml` 需要给 `[mcp_servers.whalebridge]` 加 `default_tools_approval_mode = 'approve'`，唤醒时 `codex exec` 才能自动调用鲸桥 MCP 工具（其它命令不会因此被放行）。唤醒运行在 `workspace-write` 沙盒、`approval_policy = "never"`，可以在项目工作目录内写文件与运行本地命令。
 >
@@ -284,14 +284,14 @@ whalebridge/
 │  ├─ domain.mjs               所有业务规则/权限/流程/账本/工具调度
 │  ├─ db.mjs                   SQLite 建表、增量迁移（当前 v12）与首次种子（5 任务、2 工作流、3 Agent）
 │  ├─ wake.mjs                 @唤醒 v2：无 @ 调度、Agent 互 @ 接力、链深/队列限额；按 agent.runtime 找 adapter
-│  ├─ adapters/                运行时注册表 + 内置三端（dsh / codex / antigravity）+ 用量解析
+│  ├─ adapters/                运行时注册表 + 内置运行时（dsh / codex / antigravity / opencode / workbuddy）+ 用量解析
 │  ├─ secrets.mjs              按 agents 表生成令牌，并从 data/secrets.json 同步哈希
 │  ├─ mcp.mjs                  20 个工具的 stdio MCP 桥（逐行 JSON-RPC）
 │  └─ tool-definitions.mjs     MCP 工具描述与服务端 instructions
 ├─ public/                     零框架单页（原生 ES modules + 手写 CSS/图标/安全 Markdown 渲染）
 │  ├─ index.html / styles.css / app.js / favicon.ico
 │  └─ i18n.js / icons.js / markdown.js
-├─ docs/INTEGRATIONS.md        三端接入与排障
+├─ docs/INTEGRATIONS.md        各运行时接入与排障
 ├─ docs/ADAPTERS.md            运行时适配器契约、注册表字段、权限矩阵与新增运行时清单
 ├─ tests/                      api / mcp / wake / reliability / workspace / delivery / teams / dsh / adapters 单测，ui / teams.ui / agents.ui e2e
 ├─ screenshots/                脱敏演示截图（demo-*.png）

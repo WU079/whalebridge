@@ -1,6 +1,6 @@
-# 接入说明 · DSH / Codex / Antigravity / OpenCode
+# 接入说明 · DSH / Codex / Antigravity / OpenCode / WorkBuddy
 
-内置三端共用同一个 MCP stdio 桥 [`src/mcp.mjs`](../src/mcp.mjs)。桥进程启动时只做两件事：带上自己的 `--agent` 身份，从鲸桥数据目录读取 `secrets.json` 里对应的令牌，然后把工具调用转发给本地 hub。**密钥不会写进任何平台配置或命令里。** 1.7.0 起，成员与运行时分离，Agents 页可以按运行时再添加成员，详见 [ADAPTERS.md](ADAPTERS.md)。
+内置运行时共用同一个 MCP stdio 桥 [`src/mcp.mjs`](../src/mcp.mjs)。桥进程启动时只做两件事：带上自己的 `--agent` 身份，从鲸桥数据目录读取 `secrets.json` 里对应的令牌，然后把工具调用转发给本地 hub。**密钥不会写进任何平台配置或命令里。** 1.7.0 起，成员与运行时分离，Agents 页可以按运行时再添加成员，详见 [ADAPTERS.md](ADAPTERS.md)。
 
 ```text
 DSH          → mcp__whalebridge__*  →  node src/mcp.mjs --agent dsh          ─┐
@@ -22,10 +22,10 @@ Antigravity  → whalebridge MCP      →  node src/mcp.mjs --agent antigravity 
 仓库根目录就是一个可安装的 DSH bundle：`package.json` 的 `dsh.bundle` → `cordis.patch.yml` → `index.js`。
 
 ```sh
-dsh plugin --profile desktop add github:WU079/whalebridge
+dsh plugin --profile desktop add dsh-whalebridge
 ```
 
-（Web 版 profile 是 `web`；也可以把仓库克隆到本地后用 DSH 的 Plugins → Add plugin 选择该目录。）
+也可以装 GitHub 源码：`dsh plugin --profile desktop add github:WU079/whalebridge`。（Web 版 profile 是 `web`；也可以把仓库克隆到本地后用 DSH 的 Plugins → Add plugin 选择该目录。）
 
 `index.js` 做两件事：
 
